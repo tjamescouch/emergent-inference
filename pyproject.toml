@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=65.5"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "emergent-inference"
+version = "0.1.0"
+description = "Testing whether cooperative split-premise RL communication induces transferable deductive inference in a small pretrained LM."
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+license = { text = "MIT" }
+authors = [{ name = "James Couch" }]
+dependencies = [
+    "torch==2.7.1",
+    "transformers==5.1.0",
+    "tokenizers==0.22.2",
+    "datasets==3.6.0",
+    "huggingface_hub==1.4.0",
+    "safetensors==0.5.3",
+    "accelerate==1.7.0",
+    "numpy==1.26.4",
+    "scipy==1.15.3",
+    "scikit-learn==1.7.2",
+    "matplotlib==3.10.7",
+    "PyYAML==6.0.2",
+    "tqdm==4.67.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.0.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/tjamescouch/emergent-inference"
+
+[project.scripts]
+emergent-inference = "emergent_inference.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

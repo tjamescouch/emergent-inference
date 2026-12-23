@@ -1,0 +1,24 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Packaging
+build/
+dist/
+*.egg-info/
+
+# Training artefacts & caches (locked eval sets in data/eval/ ARE tracked)
+runs/
+checkpoints/
+data/external_cache/
+.hf_cache/
+
+# OS
+.DS_Store
