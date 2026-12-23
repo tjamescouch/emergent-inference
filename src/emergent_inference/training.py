@@ -36,6 +36,7 @@ from emergent_inference.prompts import (
 )
 
 ArmName = Literal["N", "S", "S-trace", "G-KL", "G-free"]
+RewardMode = Literal["shared_binary", "split_ce_prob"]
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class TrainConfig:
     max_grad_norm: float = 1.0
     kl_coef: float = 0.05
     temperature: float = 1.0
+    reward_mode: RewardMode = "shared_binary"
     message_token_cap: int = DEFAULT_CONFIG.message_token_cap
     scratchpad_token_cap: int = DEFAULT_CONFIG.scratchpad_token_cap
     min_premise_tokens: int = DEFAULT_CONFIG.min_agent_premise_tokens
@@ -244,8 +246,9 @@ def _step_no_comm_rl(
     tokenizer: PreTrainedTokenizerBase,
     batch: Sequence[SplitProblem],
     device: torch.device,
+    reward_mode: RewardMode = "shared_binary",
 ) -> Tuple[torch.Tensor, float]:
-    """Arm N: RL on split halves with all messages blanked; shared reward 1 iff both correct."""
+    """Arm N: split halves with all messages blanked (`shared_binary` RL or `split_ce_prob` answer CE)."""
     prompts: List[str] = []
     gold_indices: List[int] = []
     for p in batch:
@@ -273,6 +276,17 @@ def _step_no_comm_rl(
     pair_logits = logits[v_idx, p_idx][:, [policy.answer_ids.yes_id, policy.answer_ids.no_id]]
     ans_values = values[v_idx, p_idx]
     log_probs = F.log_softmax(pair_logits, dim=-1)
+
+    if reward_mode == "split_ce_prob":
+        gold_expanded = torch.tensor(
+            [g for g in gold_indices for _ in (0, 1)], dtype=torch.long, device=device
+        )
+        loss_ce = F.cross_entropy(pair_logits, gold_expanded)
+        preds = pair_logits.argmax(dim=-1).tolist()
+        wins = sum(
+            1 for i, g in enumerate(gold_indices) if preds[2 * i] == g and preds[2 * i + 1] == g
+        )
+        return loss_ce, wins / len(batch)
 
     with torch.no_grad():
         probs = log_probs.exp()
@@ -343,6 +357,7 @@ def _step_game_rl(
     temperature: float,
     compute_drift_metrics: bool,
     device: torch.device,
+    reward_mode: RewardMode = "shared_binary",
     return_logprob_diagnostics: bool = False,
 ) -> Tuple[torch.Tensor, float, Dict[str, Any]]:
     """Arms G-KL and G-free: 2-round cooperative game RL with exact canonical token splicing."""
@@ -412,23 +427,41 @@ def _step_game_rl(
     ans_values = values[v_idx, p_idx]
     ans_log_probs = F.log_softmax(pair_logits, dim=-1)
 
-    with torch.no_grad():
-        sampled_ans = torch.multinomial(ans_log_probs.exp(), num_samples=1).squeeze(-1)
+    if reward_mode == "split_ce_prob":
+        gold_expanded = torch.tensor(
+            [g for g in gold_indices for _ in (0, 1)], dtype=torch.long, device=device
+        )
+        loss_ans_pg = F.cross_entropy(pair_logits, gold_expanded)
+        loss_ans_val = torch.tensor(0.0, device=device)
+        with torch.no_grad():
+            probs = ans_log_probs.exp()
+            preds = pair_logits.argmax(dim=-1).tolist()
+            ep_rewards = []
+            wins = 0
+            for i, g in enumerate(gold_indices):
+                if preds[2 * i] == g and preds[2 * i + 1] == g:
+                    wins += 1
+                mean_p_correct = 0.5 * float(probs[2 * i, g].item() + probs[2 * i + 1, g].item())
+                ep_rewards.extend([mean_p_correct, mean_p_correct])
+        rewards_t = torch.tensor(ep_rewards, dtype=torch.float32, device=device)
+    else:
+        with torch.no_grad():
+            sampled_ans = torch.multinomial(ans_log_probs.exp(), num_samples=1).squeeze(-1)
 
-    chosen_ans_lp = ans_log_probs.gather(-1, sampled_ans.unsqueeze(-1)).squeeze(-1)
+        chosen_ans_lp = ans_log_probs.gather(-1, sampled_ans.unsqueeze(-1)).squeeze(-1)
 
-    ep_rewards: List[float] = []
-    wins = 0
-    sampled_list = sampled_ans.tolist()
-    for i, g in enumerate(gold_indices):
-        win = 1.0 if (sampled_list[2 * i] == g and sampled_list[2 * i + 1] == g) else 0.0
-        wins += int(win > 0.5)
-        ep_rewards.extend([win, win])
+        ep_rewards = []
+        wins = 0
+        sampled_list = sampled_ans.tolist()
+        for i, g in enumerate(gold_indices):
+            win = 1.0 if (sampled_list[2 * i] == g and sampled_list[2 * i + 1] == g) else 0.0
+            wins += int(win > 0.5)
+            ep_rewards.extend([win, win])
 
-    rewards_t = torch.tensor(ep_rewards, dtype=torch.float32, device=device)
-    ans_adv = (rewards_t - ans_values).detach()
-    loss_ans_pg = -(ans_adv * chosen_ans_lp).mean()
-    loss_ans_val = 0.5 * F.mse_loss(ans_values, rewards_t)
+        rewards_t = torch.tensor(ep_rewards, dtype=torch.float32, device=device)
+        ans_adv = (rewards_t - ans_values).detach()
+        loss_ans_pg = -(ans_adv * chosen_ans_lp).mean()
+        loss_ans_val = 0.5 * F.mse_loss(ans_values, rewards_t)
 
     # 2. Acting agent's emitted message tokens (partner tokens masked out)
     shift_logits = logits[:, :-1, :]
@@ -579,7 +612,9 @@ def train_arm(
                 policy, tokenizer, batch, cfg.scratchpad_token_cap, device
             )
         elif cfg.arm == "N":
-            loss, acc = _step_no_comm_rl(policy, tokenizer, batch, device)
+            loss, acc = _step_no_comm_rl(
+                policy, tokenizer, batch, device, reward_mode=cfg.reward_mode
+            )
         elif cfg.arm in ("G-KL", "G-free"):
             eff_kl = cfg.kl_coef if cfg.arm == "G-KL" else 0.0
             loss, acc, extra = _step_game_rl(
@@ -592,6 +627,7 @@ def train_arm(
                 temperature=cfg.temperature,
                 compute_drift_metrics=log_this_step,
                 device=device,
+                reward_mode=cfg.reward_mode,
             )
         else:
             raise ValueError(f"Unsupported arm for training: {cfg.arm!r}")

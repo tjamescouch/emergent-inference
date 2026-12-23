@@ -279,3 +279,40 @@ def test_end_to_end_cpu_mini_rehearsal_phases_2_3_and_4(
     md_text = (tmp_path / "docs" / "RESULTS.md").read_text(encoding="utf-8")
     assert "Deeper Lookback Reference Curve:" in md_text
     assert "overall_positive" in p4_payload["verdict_summary"]
+
+
+def test_split_ce_prob_reward_mode_and_pilot_throughput_on_cpu(
+    tmp_path: Path, gpt2_tokenizer, tiny_cpu_lm
+) -> None:
+    """Verify Step 5 split learning signal and Step 6 throughput/pilot runners on CPU."""
+    from emergent_inference.phases import run_depth1_pilot_ladder, run_pytorch_throughput_benchmark
+
+    disable_model_dropout(tiny_cpu_lm)
+    tiny_dir = tmp_path / "tiny_gpt2_split"
+    tiny_cpu_lm.save_pretrained(str(tiny_dir))
+    for f in LOCAL_TOK_DIR.iterdir():
+        if f.is_file() and f.name != "config.json":
+            shutil.copy2(f, tiny_dir / f.name)
+
+    tp = run_pytorch_throughput_benchmark(
+        model_id_or_path=str(tiny_dir),
+        device_str="cpu",
+        steps=2,
+        batch_size=2,
+        reward_mode="split_ce_prob",
+    )
+    assert tp["ms_per_step"] > 0.0
+    assert "1200" in tp["projected_phase3_hours_by_budget"]
+
+    pil = run_depth1_pilot_ladder(
+        repo_root=tmp_path,
+        model_id_or_path=str(tiny_dir),
+        device_str="cpu",
+        budgets=(2, 4),
+        batch_size=2,
+        eval_batch_size=2,
+        reward_mode="split_ce_prob",
+        d1_eval_count=4,
+    )
+    assert (tmp_path / "runs" / "pilot" / "pilot_summary.json").exists()
+    assert len(pil["rungs"]) >= 1

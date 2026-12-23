@@ -404,6 +404,11 @@ def write_phase3_lock(
     batch_size: int,
     lr_lm: float,
     lr_value: float,
+    reward_mode: str = "shared_binary",
+    train_depths: Sequence[int] = DEFAULT_CONFIG.train_depths,
+    min_deeper_abs_accuracy: Optional[float] = None,
+    expected_vs_s: str = "reported_with_ci",
+    expected_vs_strace: str = "reported_with_ci",
 ) -> Dict[str, Any]:
     manifest = json.loads(eval_manifest_path.read_text(encoding="utf-8"))
     cfg = DEFAULT_CONFIG
@@ -411,13 +416,14 @@ def write_phase3_lock(
         "base_model_id": cfg.base_model_id,
         "arms": list(cfg.arms),
         "num_seeds": cfg.num_seeds,
-        "train_depths": list(cfg.train_depths),
+        "train_depths": [int(d) for d in train_depths],
         "deeper_eval_depths": list(cfg.deeper_eval_depths),
         "chosen_kl_coef": chosen_kl_coef,
         "total_episodes_per_arm": total_episodes_per_arm,
         "batch_size": batch_size,
         "lr_lm": lr_lm,
         "lr_value": lr_value,
+        "reward_mode": reward_mode,
         "protocol": {
             "rounds": cfg.rounds,
             "message_token_cap": cfg.message_token_cap,
@@ -426,8 +432,11 @@ def write_phase3_lock(
         },
         "success_criteria": {
             "min_deeper_gain_points": cfg.min_deeper_gain_points,
+            "min_deeper_abs_accuracy": min_deeper_abs_accuracy,
             "max_perplexity_ratio": cfg.max_perplexity_ratio,
             "min_entailed_message_share": cfg.min_entailed_message_share,
+            "expected_gkl_vs_S": expected_vs_s,
+            "expected_gkl_vs_S_trace": expected_vs_strace,
         },
         "eval_set_sha256": {
             name: meta["sha256"] for name, meta in sorted(manifest["sets"].items())
