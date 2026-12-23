@@ -1,0 +1,54 @@
+{
+  "sets": {
+    "deeper": {
+      "count": 300,
+      "depth_counts": {
+        "4": 150,
+        "5": 150
+      },
+      "file": "deeper.jsonl",
+      "sha256": "59ae0fc3689b91f13490d79bad4b3b37e2383a6e1274064a1e458b6ff3198d7d",
+      "yes_count": 150,
+      "yes_rate": 0.5
+    },
+    "external": {
+      "count": 300,
+      "depth_counts": {
+        "0": 92,
+        "1": 52,
+        "2": 42,
+        "3": 42,
+        "4": 39,
+        "5": 33
+      },
+      "file": "external.jsonl",
+      "sha256": "c99157a3698be3d0c7db72ce69cd2f8204cd3ecfdd6a3d7905cbd01a30a158c4",
+      "yes_count": 150,
+      "yes_rate": 0.5
+    },
+    "in_distribution": {
+      "count": 300,
+      "depth_counts": {
+        "1": 100,
+        "2": 100,
+        "3": 100
+      },
+      "file": "in_distribution.jsonl",
+      "sha256": "a01d5035d471d3383e79484b6b744d4072938906ff30b40bf1d136f0d7fc6287",
+      "yes_count": 150,
+      "yes_rate": 0.5
+    },
+    "reworded": {
+      "count": 300,
+      "depth_counts": {
+        "1": 100,
+        "2": 100,
+        "3": 100
+      },
+      "file": "reworded.jsonl",
+      "sha256": "343a6d86e7b4171a6e6c586a41a5d4b0c36b3947180f1725b58335bd490a930e",
+      "yes_count": 150,
+      "yes_rate": 0.5
+    }
+  }
+}
