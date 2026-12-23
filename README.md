@@ -40,3 +40,9 @@ make reproduce
 - [ ] **Phase 2:** Baseline `P`, seed-0 `N` and `S`, depth-1 `G-KL` KL-coefficient sweep
 - [ ] **Phase 3:** Pre-registration lock commit + full 6-arm $\times$ 5-seed training (depths 1–3)
 - [ ] **Phase 4:** Full evaluation, drift & message-shuffle checks, [docs/RESULTS.md](docs/RESULTS.md)
+
+## License & Third-Party Attributions
+
+- **Repository code & synthetic generator:** [MIT License](LICENSE) (`Copyright (c) 2026 James Couch`).
+- **External evaluation slice (`data/eval/external.jsonl`):** Adapted from **ProofWriter** (Tafjord, Dalvi & Clark, Allen Institute for AI, ACL 2021) under [**CC BY 4.0**](https://creativecommons.org/licenses/by/4.0/); see [NOTICE.md](NOTICE.md) for full attribution and modification details.
+- **Base model & generated dialogues:** Experiments use **OpenAI GPT-2 (124M)** (`openai-community/gpt2`) under OpenAI's **Modified MIT License**; all model messages, scratchpad generations, and sample dialogues reported in this project were generated using GPT-2 or fine-tuned GPT-2 checkpoints (see [NOTICE.md](NOTICE.md)).
