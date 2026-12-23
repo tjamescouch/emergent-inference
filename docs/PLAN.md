@@ -36,20 +36,25 @@ To separate the scientific mechanism from our own toolchain while respecting wal
 
 The game is built so that deriving conclusions is the cheapest way to win. Each property below closes one shortcut.
 
-- **Problem generator.** A seeded program emits Horn-clause problems in templated English: facts (“Ann is tall”), rules (“If someone is tall and kind, they are brave”) and one yes/no query. A forward-chaining solver computes the answer and the proof depth, which is the number of rule applications needed. Labels are balanced at 50% yes.
-- **Split.** Each problem has two disjoint candidate chains to the query, chain 1 and chain 2. Agent A holds the first part of exactly one chain, which derives an intermediate fact. Agent B holds the second part of exactly one chain, which runs from that chain’s intermediate fact to the query. The answer is yes when both hold parts of the same chain and no when they hold parts of different chains.
-  Which chain each agent holds is an independent fair coin, and names are randomised, so each agent’s view is equally likely under yes and no. The best possible score from one half alone is exactly 50%. Distractor facts and rules are drawn independently of the label. Which agent holds the first part is also randomised.
-  Proof depth is the length of the full chain. A has to derive its intermediate fact and send it; B has to check whether its rules continue from that fact and report back.
+- **Problem generator (v2).** A seeded program (`emergent-inference:v2`) emits Horn-clause problems in templated English: facts (“Ann is tall”), rules (“If someone is tall and kind, they are brave”) and one yes/no query. A forward-chaining solver computes the answer and the proof depth, which is the number of rule applications needed. Labels are balanced at 50% yes.
+- **Split (Generator v2 — closing relational shortcuts).** Each problem has two candidate chains to the query, chain 1 and chain 2, split at $k = 0$ (depth 1) or $k = \lceil \text{depth} / 2 \rceil$ ($\text{depth} \ge 2$):
+  1. *Rules for both chains in each half:* The first-part holder gets rules $1 \dots k$ of **both** chain 1 and chain 2; the second-part holder gets rules $k+1 \dots \text{depth}$ of **both** chains.
+  2. *Facts support one chain per half; the other is a near miss:* Each agent's independent fair coin picks its supported chain, which gets every fact its rules need on the query entity. In the unsupported chain, one needed fact—at a break slot drawn uniformly *before* the chain coins—is reassigned to another entity (e.g., “Uma is neat” becomes “Sam is neat”), so the attribute word remains present in the text without binding to the query entity.
+  3. *Query-entity distractors:* Each half includes at least one distractor rule that fires for the query entity and one that nearly fires for the query entity.
+  4. *Exact mirror & solver invariants:* Because break slots, names, and sentence permutations are drawn before the two fair chain coins, flipping the partner's coin leaves an agent's view character-identical while flipping the label (`yes` $\leftrightarrow$ `no`), keeping the single-half Bayes floor at 50%. The solver verifies that the first half alone entails the supported chain's intermediate fact (in $k$ steps) and does **not** entail the unsupported chain's intermediate fact.
+  Proof depth is the length of the full chain. In a solo “yes” problem, one chain is intact end-to-end and the other is broken twice; in a solo “no” problem, each chain is broken once (one in its first part and one in its second), so confirming “yes” requires tracing an intact chain all the way to its base fact. (Note: at depth 1, $k = 0$, so the first-part holder has no chain rules and looks up which base fact binds to the query entity; depth-1 in-game gains show channel use rather than inference.)
 - **Protocol.**
   1. Each agent sees its own premises and the query.
   2. Agents alternate messages for 2 rounds, 4 messages in total.
   3. Each message is capped at 12 tokens, so each agent sends at most 24 tokens. Each agent’s premises are at least 80 tokens, which keeps its outgoing budget at or below 30% of them.
   4. Both agents emit yes or no.
-  5. Shared reward: 1 if both are correct, 0 otherwise.
+  5. Shared reward: 1 if both are correct, 0 otherwise *(open pre-lock proposal: split learning signal with answer cross-entropy on solver label + mean correct-answer probability reward for message tokens)*.
 
 | Property | Shortcut it closes |
 | :--- | :--- |
 | Split premises, verified undecidable alone | Answering without the partner |
+| Both chains' rules in each half + near-miss entity reassignment | In-game missing-word lookup & solo dangling-antecedent check |
+| Firing & near-firing distractors on the query entity | Finding relevant rules by query-entity name alone |
 | Token cap below premise length | Copying premises instead of deriving conclusions |
 | Fresh seeded problems every episode | Memorising answers |
 | Solver-checked reward | Being rewarded for persuasive but wrong messages |
@@ -87,7 +92,7 @@ The experiment compares six arms that share one base model, one generator and on
 
 Every arm is scored the same way: the trained model answers alone, with all premises in one prompt. In-game accuracy is reported but is not the result.
 
-- **Solo format.** The primary score uses a scratchpad: the model writes up to 48 tokens of free text, the same as the game’s total message budget, and then the answer is constrained to yes or no. The secondary score is direct: yes or no on the next token with no scratchpad. Every arm is scored in both formats with the same two prompts. The solo prompt reuses the game’s agent template so that the game arms see a familiar layout.
+- **Solo format & diagnostic breakdown.** The primary score uses a scratchpad: the model writes up to 48 tokens of free text, the same as the game’s total message budget, and then the answer is constrained to yes or no. The secondary score is direct: yes or no on the next token with no scratchpad. Every arm is scored in both formats with the same two prompts. The solo prompt reuses the game’s agent template so that the game arms see a familiar layout. Solo results also break down `"yes"` accuracy by depth and `"no"` accuracy by break slot alongside the truncated-lookback reference curves (`0..depth` backward-chaining steps) to show how many steps each model actually traces. Depth-1 in-game scores are reported as a channel-use check, not cited as evidence of inference.
 
 ### Evaluation sets (all generated once and locked before any training)
 
@@ -104,13 +109,21 @@ Every arm is scored the same way: the trained model answers alone, with all prem
 - Share of messages that a template parser reads as a well-formed fact, and share of those that the solver confirms follow from the sender’s premises.
 - Message shuffle: swap each episode’s messages with another episode’s. In-game accuracy should fall to 50%. If it does not, the agents are not using the channel.
 
-### Success criteria (defaults before the lock)
+### Success criteria (defaults & proposed Deeper extrapolation bar before the lock)
 
-1. `G-KL` beats `P` on the Deeper set, in the scratchpad format, by at least 5 points of accuracy, with a 95% interval across seeds that excludes zero.
+1. `G-KL` beats `P` on the Deeper set, in the scratchpad format, by at least 5 points of accuracy, with a 95% interval across seeds that excludes zero *(proposed revision awaiting lock sign-off: `G-KL` scratchpad accuracy on `Deeper` must also exceed the 3-step truncated-lookback line—~65%, recomputed on the locked `deeper.jsonl` set—with a 95% interval across seeds excluding that bar, demonstrating extrapolation beyond the 3-step training horizon)*.
 2. `G-KL` message perplexity is at most 1.5 times that of the premise sentences.
 3. At least 80% of parsed `G-KL` messages follow from the sender’s premises.
 
-The comparison of `G-KL` with `S` (and `S-trace`) is reported as a number with its interval and no pass mark. All criteria and the evaluation sets are committed before the first training run of Phase 3.
+The expected direction of `G-KL` against `S` and `S-trace` on `Deeper` and `Reworded` is stated before the Phase 3 lock, and comparisons are reported with 95% intervals. All criteria and the evaluation sets are committed before the first training run of Phase 3.
+
+### Open pre-lock decisions (v2 dev note)
+
+- [ ] Approve split learning signal (`answer` cross-entropy on solver label + mean correct-answer probability reward for message tokens across `N`, `G-KL`, `G-free`).
+- [ ] Keep depth 1 in the curriculum as a channel-lookup warm-up, or start training at depth 2.
+- [ ] Adopt the 3-step lookback line (~65% on `Deeper`) as an added bar for Criterion 1.
+- [ ] Pre-register the expected direction of `G-KL` against `S` and `S-trace`.
+- [ ] Set the episode ceiling for the depth-1 pilot budget ladder (`1,200`, `12,000`, `120,000`).
 
 ## Work steps for Carbon
 
@@ -119,12 +132,12 @@ The comparison of `G-KL` with `S` (and `S-trace`) is reported as a number with i
    - Write `docs/RELATED.md`: one paragraph each on AI-safety debate, prover-verifier games, language drift in communicating agents, and self-play for reasoning, with links to the papers actually opened.
    - Confirm the external benchmark and the base model.
    - Gate: James approves the open decisions.
-2. **Phase 1: generator and solver.**
-   - Implement the generator, the forward-chaining solver, the splitter and the template parser, with unit tests.
-   - Property tests: for every problem, the mirror problem with the same view for one agent and the opposite label is generated with equal probability; labels are 50% yes at every depth; the same seed gives the same problem.
-   - Run the bag-of-words artefact check on whole problems and on each agent’s half alone.
-   - Generate and commit the four evaluation sets.
-   - Gate: all tests pass and the artefact check is within 2 points of 50%.
+2. **Phase 1: generator, solver, and shortcut battery.**
+   - Implement Generator v2, the forward-chaining solver, the splitter and the template parser, with unit tests.
+   - Property tests: mirror problem with identical agent view and opposite label is generated with equal probability; labels are 50% yes at every depth; same seed gives same problem; neither half entails the query; the supported intermediate is derivable from the first half alone and the unsupported intermediate is not.
+   - Run the bag-of-words artefact check (`50% ± 2%`) and the **shortcut battery** (`tests/test_shortcuts.py`, 2,000 problems per depth and template family: in-game missing-word lookup `50% ± 3%`, solo dangling antecedent `50% ± 3%`, count features `50% ± 3%` on whole/A/B, truncated lookback $\ge 2$ steps short $\le 70\%$, full lookback curves reported, plus external ProofWriter diagnostic report).
+   - Regenerate and commit the generated evaluation sets (`in_distribution`, `deeper`, `reworded`, keeping `external` unchanged) and updated `manifest.json`.
+   - Gate: all unit, property, bag-of-words, and shortcut-battery checks pass.
 3. **Phase 2: baselines and a working game loop.**
    - Score arm `P`. Train arms `N` and `S` on seed 0.
    - Train `G-KL` at depth 1 on seed 0 and run the KL sweep.

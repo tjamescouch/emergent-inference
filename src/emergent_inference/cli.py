@@ -129,7 +129,45 @@ def cmd_phase1(regenerate: bool = False) -> int:
         f"  Gate check (<= 2.00 pts from 50.00%): "
         f"{'PASS' if res.passed else 'FAIL'} (max dev {res.max_deviation_from_chance * 100:.2f} pts)"
     )
-    return 0 if res.passed else 1
+
+    from emergent_inference.eval_sets import load_eval_set
+    from emergent_inference.shortcuts import (
+        report_external_proofwriter_shortcuts,
+        run_shortcut_battery,
+    )
+
+    print("\nRunning Phase 1 Shortcut Battery (2,000 v2 problems per depth & family)...")
+    all_shortcuts_ok = True
+    for family in ("train", "reworded"):
+        for depth in (1, 2, 3, 4, 5):
+            sample_probs = [
+                generate_problem(
+                    seed=500_000 + (0 if family == "train" else 200_000) + depth * 10_000 + idx,
+                    depth=depth,
+                    template_family=family,  # type: ignore[arg-type]
+                    token_counter=counter,
+                )
+                for idx in range(2000)
+            ]
+            rep = run_shortcut_battery(sample_probs, depth=depth)
+            all_shortcuts_ok = all_shortcuts_ok and rep.passed_gate
+            lb_str = " ".join(f"s{k}={v*100:4.1f}%" for k, v in rep.lookback_by_steps.items())
+            print(
+                f"  [{family:8s} d={depth}] wl=({rep.word_lookup_a_acc*100:4.1f}%,{rep.word_lookup_b_acc*100:4.1f}%) "
+                f"dang={rep.dangling_antecedent_acc*100:4.1f}% "
+                f"cnt=({rep.count_whole_acc*100:4.1f}%,{rep.count_a_acc*100:4.1f}%,{rep.count_b_acc*100:4.1f}%) "
+                f"| {lb_str} [{'PASS' if rep.passed_gate else 'FAIL'}]"
+            )
+
+    ext_path = EVAL_DIR / "external.jsonl"
+    if ext_path.exists():
+        ext_rep = report_external_proofwriter_shortcuts(load_eval_set(ext_path))
+        print("\nExternal ProofWriter diagnostic shortcut report (no gate):", json.dumps(ext_rep))
+
+    if "deeper_lookback_reference" in manifest:
+        print("Deeper 3-step lookback reference on locked set:", manifest["deeper_lookback_reference"].get("3"))
+
+    return 0 if (res.passed and all_shortcuts_ok) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:

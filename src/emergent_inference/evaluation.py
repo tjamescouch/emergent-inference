@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
 import random
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -23,21 +23,21 @@ from emergent_inference.eval_sets import EvalItem, sha256_file
 from emergent_inference.generator import SplitProblem
 from emergent_inference.model import (
     AnswerTokenIds,
-    generate_message_batch,
     generate_scratchpad_batch,
     predict_constrained_yes_no_batch,
 )
 from emergent_inference.parser import evaluate_dialogue_messages
 from emergent_inference.prompts import (
-    Role,
+    GeneratedMessage,
+    build_game_answer_prompt_ids,
     build_tokenized_agent_trajectory,
     format_blanked_game_answer_prompt,
-    format_game_answer_prompt,
-    format_game_message_prompt,
     format_solo_direct_prompt,
     format_solo_scratchpad_prompt,
     format_solo_scratchpad_with_notes_for_answer,
 )
+from emergent_inference.shortcuts import score_truncated_lookback
+from emergent_inference.training import rollout_game_episodes
 
 
 @dataclass(frozen=True)
@@ -48,6 +48,10 @@ class SoloEvalMetrics:
     direct_accuracy: float
     scratchpad_by_depth: Dict[str, float]
     direct_by_depth: Dict[str, float]
+    # Diagnostic breakdowns requested by v2 dev note:
+    scratchpad_yes_by_depth: Dict[str, float] = field(default_factory=dict)
+    scratchpad_no_by_break_slot: Dict[str, float] = field(default_factory=dict)
+    lookback_reference_by_steps: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -63,6 +67,7 @@ class GameAndDriftMetrics:
     parsed_fact_rate: float
     own_entailed_share: float
     epistemic_entailed_share: float
+    reencode_violation_rate: float
     sample_dialogues: List[Dict[str, Any]]
 
 
@@ -90,17 +95,18 @@ def evaluate_solo_set(
     batch_size: int = 32,
     scratchpad_token_cap: int = DEFAULT_CONFIG.scratchpad_token_cap,
 ) -> SoloEvalMetrics:
-    """Evaluate `lm` solo (all premises in view) in both Scratchpad (primary) and Direct formats."""
+    """Evaluate `lm` solo in Scratchpad and Direct formats, recording yes-by-depth & no-by-break-slot."""
     lm.eval()
     sp_correct = 0
     dir_correct = 0
     sp_depth_hits: Dict[str, List[int]] = {}
     dir_depth_hits: Dict[str, List[int]] = {}
+    yes_depth_hits: Dict[str, List[int]] = {}
+    no_slot_hits: Dict[str, List[int]] = {}
 
     for start in range(0, len(items), batch_size):
         batch = items[start : start + batch_size]
 
-        # 1. Primary: Scratchpad (<=48 free-text tokens, then constrained yes/no)
         sp_prompts = [
             format_solo_scratchpad_prompt(it.all_premises_text, it.query_text) for it in batch
         ]
@@ -122,7 +128,6 @@ def evaluate_solo_set(
             lm=lm, tokenizer=tokenizer, answer_prompts=sp_ans_prompts, answer_ids=answer_ids
         )
 
-        # 2. Secondary: Direct (immediate constrained yes/no)
         dir_prompts = [
             format_solo_direct_prompt(it.all_premises_text, it.query_text) for it in batch
         ]
@@ -139,6 +144,20 @@ def evaluate_solo_set(
             sp_depth_hits.setdefault(d_key, []).append(hit_sp)
             dir_depth_hits.setdefault(d_key, []).append(hit_dir)
 
+            if it.label == "yes":
+                yes_depth_hits.setdefault(d_key, []).append(hit_sp)
+            elif it.split_problem is not None:
+                slot_key = f"d{it.depth}_slot{it.split_problem.break_slot_first}"
+                no_slot_hits.setdefault(slot_key, []).append(hit_sp)
+
+    # Compute exact truncated lookback reference curve when structured SplitProblems are present
+    split_probs = [it.split_problem for it in items if it.split_problem is not None]
+    lookback_refs: Dict[str, float] = {}
+    if split_probs:
+        max_d = max(p.depth for p in split_probs)
+        for s in range(0, max_d + 1):
+            lookback_refs[str(s)] = score_truncated_lookback(split_probs, steps=s)
+
     n = max(len(items), 1)
     set_name = items[0].set_name if items else "empty"
     return SoloEvalMetrics(
@@ -148,6 +167,9 @@ def evaluate_solo_set(
         direct_accuracy=dir_correct / n,
         scratchpad_by_depth={k: sum(v) / len(v) for k, v in sorted(sp_depth_hits.items())},
         direct_by_depth={k: sum(v) / len(v) for k, v in sorted(dir_depth_hits.items())},
+        scratchpad_yes_by_depth={k: sum(v) / len(v) for k, v in sorted(yes_depth_hits.items())},
+        scratchpad_no_by_break_slot={k: sum(v) / len(v) for k, v in sorted(no_slot_hits.items())},
+        lookback_reference_by_steps=lookback_refs,
     )
 
 
@@ -183,7 +205,7 @@ def evaluate_game_drift_and_shuffle(
     device = next(lm.parameters()).device
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else answer_ids.eos_id
 
-    all_episodes_turns: List[List[Tuple[Role, List[int], str]]] = []
+    all_episodes_turns: List[List[GeneratedMessage]] = []
     pred_a_all: List[str] = []
     pred_b_all: List[str] = []
 
@@ -196,10 +218,12 @@ def evaluate_game_drift_and_shuffle(
     parsed_msgs = 0
     own_entailed = 0
     epi_entailed = 0
+    reencode_violations = 0
+
+    blank_tok_ids = tuple(tokenizer.encode(" [blank]", add_special_tokens=False))
 
     for start in range(0, len(problems), batch_size):
         batch = problems[start : start + batch_size]
-        bsz = len(batch)
 
         if blank_messages:
             a_ans_prompts = [
@@ -214,54 +238,40 @@ def evaluate_game_drift_and_shuffle(
             pred_b_all.extend(pb)
             for _ in batch:
                 all_episodes_turns.append([
-                    ("A", [], "[blank]"),
-                    ("B", [], "[blank]"),
-                    ("A", [], "[blank]"),
-                    ("B", [], "[blank]"),
+                    GeneratedMessage("A", blank_tok_ids, " [blank]", "[blank]", True),
+                    GeneratedMessage("B", blank_tok_ids, " [blank]", "[blank]", True),
+                    GeneratedMessage("A", blank_tok_ids, " [blank]", "[blank]", True),
+                    GeneratedMessage("B", blank_tok_ids, " [blank]", "[blank]", True),
                 ])
             continue
 
-        ep_turns: List[List[Tuple[Role, List[int], str]]] = [[] for _ in range(bsz)]
-        for role in ("A", "B", "A", "B"):
-            t_prompts = []
-            for i, p in enumerate(batch):
-                prem = p.agent_a.text if role == "A" else p.agent_b.text
-                prior = [(r, txt) for (r, _ids, txt) in ep_turns[i]]
-                t_prompts.append(format_game_message_prompt(role, prem, p.query_text, prior))
-            gen_out = generate_message_batch(
-                lm=lm,
-                tokenizer=tokenizer,
-                prompts=t_prompts,
-                answer_ids=answer_ids,
-                max_new_tokens=message_token_cap,
-                do_sample=False,
-            )
-            for i, (tids, clean_txt) in enumerate(gen_out):
-                ep_turns[i].append((role, tids, clean_txt))
-
+        ep_turns = rollout_game_episodes(
+            lm=lm,
+            tokenizer=tokenizer,
+            answer_ids=answer_ids,
+            batch=batch,
+            message_token_cap=message_token_cap,
+            do_sample=False,
+        )
         all_episodes_turns.extend(ep_turns)
 
-        a_ans_prompts = [
-            format_game_answer_prompt(
-                "A", p.agent_a.text, p.query_text, [(r, txt) for (r, _ids, txt) in ep_turns[i]]
-            )
+        a_ans_ids = [
+            build_game_answer_prompt_ids(tokenizer, "A", p.agent_a.text, p.query_text, ep_turns[i])
             for i, p in enumerate(batch)
         ]
-        b_ans_prompts = [
-            format_game_answer_prompt(
-                "B", p.agent_b.text, p.query_text, [(r, txt) for (r, _ids, txt) in ep_turns[i]]
-            )
+        b_ans_ids = [
+            build_game_answer_prompt_ids(tokenizer, "B", p.agent_b.text, p.query_text, ep_turns[i])
             for i, p in enumerate(batch)
         ]
-        pa, _ = predict_constrained_yes_no_batch(lm, tokenizer, a_ans_prompts, answer_ids)
-        pb, _ = predict_constrained_yes_no_batch(lm, tokenizer, b_ans_prompts, answer_ids)
+        pa, _ = predict_constrained_yes_no_batch(lm, tokenizer, a_ans_ids, answer_ids)
+        pb, _ = predict_constrained_yes_no_batch(lm, tokenizer, b_ans_ids, answer_ids)
         pred_a_all.extend(pa)
         pred_b_all.extend(pb)
 
-        # Frozen pretrained perplexity & template-parser / solver entailment checks
         trajs = []
         for i, p in enumerate(batch):
-            transcript = [(r, txt) for (r, _ids, txt) in ep_turns[i]]
+            reencode_violations += sum(1 for m in ep_turns[i] if not m.reencode_matches)
+            transcript = [(m.sender, m.clean_text) for m in ep_turns[i]]
             rep = evaluate_dialogue_messages(
                 transcript, p.agent_a.facts, p.agent_a.rules, p.agent_b.facts, p.agent_b.rules
             )
@@ -281,7 +291,6 @@ def evaluate_game_drift_and_shuffle(
                 )
             )
 
-        # Process frozen-LM perplexity in small microbatches (<=8 views) so [N, T, V] logits stay <400 MB
         ppl_microbatch = 8
         for mb_start in range(0, len(trajs), ppl_microbatch):
             sub_trajs = trajs[mb_start : mb_start + ppl_microbatch]
@@ -321,24 +330,24 @@ def evaluate_game_drift_and_shuffle(
     a_hits = sum(1 for p, pa in zip(problems, pred_a_all) if pa == p.label)
     b_hits = sum(1 for p, pb in zip(problems, pred_b_all) if pb == p.label)
 
-    # Message-shuffle check: swap every episode's 4-message transcript with another episode's
+    # Message-shuffle check splicing the swapped episodes' exact canonical message token IDs
     derangement = _seeded_derangement(len(problems), seed=sample_dialogue_seed)
     shuf_wins = 0
     for start in range(0, len(problems), batch_size):
         end = min(len(problems), start + batch_size)
-        a_shuf_prompts = []
-        b_shuf_prompts = []
+        a_shuf_ids = []
+        b_shuf_ids = []
         for idx in range(start, end):
             p = problems[idx]
-            swapped_msgs = [(r, txt) for (r, _ids, txt) in all_episodes_turns[derangement[idx]]]
-            a_shuf_prompts.append(
-                format_game_answer_prompt("A", p.agent_a.text, p.query_text, swapped_msgs)
+            swapped_msgs = all_episodes_turns[derangement[idx]]
+            a_shuf_ids.append(
+                build_game_answer_prompt_ids(tokenizer, "A", p.agent_a.text, p.query_text, swapped_msgs)
             )
-            b_shuf_prompts.append(
-                format_game_answer_prompt("B", p.agent_b.text, p.query_text, swapped_msgs)
+            b_shuf_ids.append(
+                build_game_answer_prompt_ids(tokenizer, "B", p.agent_b.text, p.query_text, swapped_msgs)
             )
-        spa, _ = predict_constrained_yes_no_batch(lm, tokenizer, a_shuf_prompts, answer_ids)
-        spb, _ = predict_constrained_yes_no_batch(lm, tokenizer, b_shuf_prompts, answer_ids)
+        spa, _ = predict_constrained_yes_no_batch(lm, tokenizer, a_shuf_ids, answer_ids)
+        spb, _ = predict_constrained_yes_no_batch(lm, tokenizer, b_shuf_ids, answer_ids)
         for idx, pa_s, pb_s in zip(range(start, end), spa, spb):
             if pa_s == problems[idx].label and pb_s == problems[idx].label:
                 shuf_wins += 1
@@ -346,7 +355,6 @@ def evaluate_game_drift_and_shuffle(
     msg_ppl = math.exp(min(20.0, msg_nll_sum / max(msg_tok_count, 1))) if msg_tok_count else 1.0
     prem_ppl = math.exp(min(20.0, prem_nll_sum / max(prem_tok_count, 1))) if prem_tok_count else 1.0
 
-    # Deterministic seed-chosen sample dialogues (not cherry-picked by hand)
     rng = random.Random(sample_dialogue_seed)
     indices = list(range(len(problems)))
     rng.shuffle(indices)
@@ -364,7 +372,7 @@ def evaluate_game_drift_and_shuffle(
             "agent_a_premises": p.agent_a.text,
             "agent_b_premises": p.agent_b.text,
             "messages": [
-                {"sender": r, "text": txt} for (r, _ids, txt) in all_episodes_turns[idx]
+                {"sender": m.sender, "text": m.clean_text} for m in all_episodes_turns[idx]
             ],
             "agent_a_answer": pred_a_all[idx],
             "agent_b_answer": pred_b_all[idx],
@@ -383,13 +391,9 @@ def evaluate_game_drift_and_shuffle(
         parsed_fact_rate=parsed_msgs / max(tot_msgs, 1),
         own_entailed_share=own_entailed / max(parsed_msgs, 1) if parsed_msgs else 0.0,
         epistemic_entailed_share=epi_entailed / max(parsed_msgs, 1) if parsed_msgs else 0.0,
+        reencode_violation_rate=reencode_violations / max(tot_msgs, 1),
         sample_dialogues=samples,
     )
-
-
-# ---------------------------------------------------------------------------
-# Phase 3 Pre-Registration Lock Management
-# ---------------------------------------------------------------------------
 
 
 def write_phase3_lock(
@@ -447,11 +451,6 @@ def verify_phase3_lock(lock_path: Path, eval_dir: Path) -> Dict[str, Any]:
                 f"Expected {expected_hash}, got {actual_hash}."
             )
     return lock_data
-
-
-# ---------------------------------------------------------------------------
-# Phase 4 Drift Figure & Technical Note (`docs/RESULTS.md`)
-# ---------------------------------------------------------------------------
 
 
 def save_drift_plot(
@@ -521,11 +520,10 @@ def write_results_markdown(
     game_results: Dict[str, List[GameAndDriftMetrics]],
     deviations: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    """Generate `docs/RESULTS.md` summarizing transfer scores, drift/shuffle checks, and 10 dialogues."""
+    """Generate `docs/RESULTS.md` summarizing transfer scores, lookback bars, drift, and 10 dialogues."""
     sets_order = ("in_distribution", "deeper", "reworded", "external")
     arms_order = ("P", "N", "S", "S-trace", "G-KL", "G-free")
 
-    # Evaluate the 3 pre-registered success criteria
     p_deeper_sp = solo_results["P"]["deeper"][0].scratchpad_accuracy * 100.0
     gkl_deeper_sp_seeds = [m.scratchpad_accuracy * 100.0 for m in solo_results["G-KL"]["deeper"]]
     deeper_diffs = [g - p_deeper_sp for g in gkl_deeper_sp_seeds]
@@ -546,7 +544,7 @@ def write_results_markdown(
 
     ppl_mean, ppl_ci, _ = mean_and_ci95(ppl_ratios)
     ent_mean, ent_ci, _ = mean_and_ci95([x * 100.0 for x in ent_epi])
-    own_mean, own_ci, _ = mean_and_ci95([x * 100.0 for x in ent_own])
+    own_mean, _own_ci, _ = mean_and_ci95([x * 100.0 for x in ent_own])
 
     crit = lock_data["success_criteria"]
     c1_pass = (diff_mean >= crit["min_deeper_gain_points"]) and (diff_low > 0.0)
@@ -557,6 +555,11 @@ def write_results_markdown(
     hours = total_compute_seconds / 3600.0
     verdict_word = "POSITIVE" if overall_positive else "NEGATIVE"
 
+    deeper_lookback = solo_results["P"]["deeper"][0].lookback_reference_by_steps
+    lookback_ref_line = ", ".join(
+        f"{k}-step={v*100:.1f}%" for k, v in sorted(deeper_lookback.items(), key=lambda kv: int(kv[0]))
+    )
+
     lines: List[str] = [
         "# Emergent Inference: Technical Note & Results",
         "",
@@ -565,6 +568,7 @@ def write_results_markdown(
         f"- **Base Model:** `{lock_data['base_model_id']}` (124M parameters; all model dialogues and scratchpads below were generated by GPT-2 or fine-tuned GPT-2 checkpoints under OpenAI's Modified MIT License)",
         f"- **Pre-Registration Lock Commit:** `{lock_commit}` (`KL coef = {lock_data['chosen_kl_coef']}`, `{lock_data['total_episodes_per_arm']}` training problems/arm, `{lock_data['num_seeds']}` seeds)",
         f"- **Total Compute Time:** `{total_compute_seconds:.1f}s` (`{hours:.2f} hours`)",
+        f"- **Deeper Lookback Reference Curve:** {lookback_ref_line or 'n/a'}",
         "",
         "## 1. Pre-Registered Success Criteria",
         "",
@@ -574,7 +578,7 @@ def write_results_markdown(
         f"| 2. Message / Premise perplexity ratio | `<= {crit['max_perplexity_ratio']:.2f}x` | `{ppl_mean:.2f}x` | `+/- {ppl_ci:.2f}x` | **{'PASS' if c2_pass else 'FAIL'}** |",
         f"| 3. Entailed share of parsed messages | `>= {crit['min_entailed_message_share']*100:.0f}%` | `{ent_mean:.1f}%` *(own-only: `{own_mean:.1f}%`)* | `+/- {ent_ci:.1f}%` | **{'PASS' if c3_pass else 'FAIL'}** |",
         "",
-        "**Control Comparisons on Deeper (Scratchpad, reported with 95% interval, no pass mark):**",
+        "**Control Comparisons on Deeper (Scratchpad, reported with 95% interval):**",
         f"- `G-KL - S`: `{vs_s_mean:+.2f} +/- {vs_s_ci:.2f}` percentage points",
         f"- `G-KL - S-trace`: `{vs_st_mean:+.2f} +/- {vs_st_ci:.2f}` percentage points",
         "",
@@ -652,6 +656,7 @@ def write_results_markdown(
         "## 5. Limitations & Deviations",
         "",
         "- **Model scale:** Results are measured at a single small scale (`openai-community/gpt2`, 124M parameters, 12 transformer layers). Larger models with stronger pretrained syntactic working memory may exhibit sharper phase transitions under self-play RL.",
+        "- **Depth 1 channel vs. inference:** At depth 1 ($k = 0$), the first-part holder has no chain rules and selects which base fact binds to the query entity; in-game gains at depth 1 show channel use rather than multi-step deduction.",
         "- **Logical expressivity:** Problems are restricted to positive unary-predicate Horn clauses under the Closed-World Assumption; classical negation, existential quantifiers, relational predicates, and pragmatic implicature are out of scope.",
         "- **Purely cooperative reward:** Both agents share an exact solver-verified reward without an adversary or bounded learned verifier; adding a verifier agent or debate opponent is reserved for a separate study.",
         "- **Deviations from pre-registered plan:** "

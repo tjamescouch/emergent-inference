@@ -9,6 +9,7 @@ import subprocess
 import time
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
+from torch import nn
 import torch
 import torch.nn.functional as F
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
@@ -19,15 +20,17 @@ from emergent_inference.generator import SplitProblem, TokenCounter, generate_pr
 from emergent_inference.model import (
     AnswerTokenIds,
     PolicyWithBaseline,
+    disable_model_dropout,
     generate_message_batch,
     release_accelerator_memory,
 )
 from emergent_inference.parser import evaluate_dialogue_messages
 from emergent_inference.prompts import (
+    GeneratedMessage,
     Role,
+    build_game_turn_prompt_ids,
     build_tokenized_agent_trajectory,
     format_blanked_game_answer_prompt,
-    format_game_message_prompt,
     format_solo_direct_prompt,
     format_solo_scratchpad_prompt,
 )
@@ -63,6 +66,7 @@ class CheckpointLogEntry:
     loss: float
     train_accuracy: float
     mean_kl: float = 0.0
+    reencode_violation_rate: Optional[float] = None
     msg_perplexity: Optional[float] = None
     premise_perplexity: Optional[float] = None
     perplexity_ratio: Optional[float] = None
@@ -100,11 +104,7 @@ def build_curriculum_problem_stream(
     token_counter: TokenCounter,
     min_premise_tokens: int = DEFAULT_CONFIG.min_agent_premise_tokens,
 ) -> List[SplitProblem]:
-    """Generate the deterministic sequence of training problems for `(seed, total_episodes)`.
-
-    Every trained arm on `seed` receives this exact sequence in the exact same order.
-    All seeds satisfy `problem_seed < TRAIN_SEED_CEILING (1_000_000)`.
-    """
+    """Generate the deterministic sequence of training problems for `(seed, total_episodes)`."""
     if seed < 0 or (seed + 1) * 100_000 > TRAIN_SEED_CEILING:
         raise ValueError(f"Training seed {seed} must be in 0..9 to stay below TRAIN_SEED_CEILING.")
     if total_episodes > 100_000:
@@ -216,7 +216,6 @@ def _step_supervised_trace(
     out = policy.lm(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
     logits = out.logits
 
-    # Next-token cross-entropy over derivation tokens
     shift_logits = logits[:, :-1, :]
     shift_targets = input_ids[:, 1:]
     shift_mask = trace_mask[:, 1:]
@@ -228,7 +227,6 @@ def _step_supervised_trace(
         else torch.tensor(0.0, device=device)
     )
 
-    # Constrained 2-way cross-entropy on the final yes/no token
     targets = torch.tensor(
         [0 if p.label == "yes" else 1 for p in batch], dtype=torch.long, device=device
     )
@@ -278,7 +276,7 @@ def _step_no_comm_rl(
 
     with torch.no_grad():
         probs = log_probs.exp()
-        sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)  # [2B]
+        sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
 
     chosen_lp = log_probs.gather(-1, sampled.unsqueeze(-1)).squeeze(-1)
 
@@ -297,6 +295,44 @@ def _step_no_comm_rl(
     return loss_pg + loss_val, wins / len(batch)
 
 
+def rollout_game_episodes(
+    lm: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    answer_ids: AnswerTokenIds,
+    batch: Sequence[SplitProblem],
+    message_token_cap: int = DEFAULT_CONFIG.message_token_cap,
+    do_sample: bool = True,
+    temperature: float = 1.0,
+) -> List[List[GeneratedMessage]]:
+    """Run 4-turn alternating message rollout keeping ONE canonical `token_ids` per message."""
+    bsz = len(batch)
+    episodes_turns: List[List[GeneratedMessage]] = [[] for _ in range(bsz)]
+    turn_schedule: Tuple[Role, ...] = ("A", "B", "A", "B")
+
+    for role in turn_schedule:
+        turn_prompt_ids: List[List[int]] = []
+        for i, p in enumerate(batch):
+            prem = p.agent_a.text if role == "A" else p.agent_b.text
+            turn_prompt_ids.append(
+                build_game_turn_prompt_ids(tokenizer, role, prem, p.query_text, episodes_turns[i])
+            )
+
+        gen_batch = generate_message_batch(
+            lm=lm,
+            tokenizer=tokenizer,
+            prompts=turn_prompt_ids,
+            answer_ids=answer_ids,
+            sender_role=role,
+            max_new_tokens=message_token_cap,
+            do_sample=do_sample,
+            temperature=temperature,
+        )
+        for i, msg in enumerate(gen_batch):
+            episodes_turns[i].append(msg)
+
+    return episodes_turns
+
+
 def _step_game_rl(
     policy: PolicyWithBaseline,
     ref_lm: Optional[PreTrainedModel],
@@ -307,46 +343,46 @@ def _step_game_rl(
     temperature: float,
     compute_drift_metrics: bool,
     device: torch.device,
-) -> Tuple[torch.Tensor, float, Dict[str, float]]:
-    """Arms G-KL and G-free: 2-round cooperative game RL with view-conditioned baseline & message KL."""
+    return_logprob_diagnostics: bool = False,
+) -> Tuple[torch.Tensor, float, Dict[str, Any]]:
+    """Arms G-KL and G-free: 2-round cooperative game RL with exact canonical token splicing."""
     bsz = len(batch)
-    # Track 4 turns per episode: list of `(sender_role, exact_token_ids, clean_text)`
-    episodes_turns: List[List[Tuple[Role, List[int], str]]] = [[] for _ in range(bsz)]
+    episodes_turns = rollout_game_episodes(
+        lm=policy.lm,
+        tokenizer=tokenizer,
+        answer_ids=policy.answer_ids,
+        batch=batch,
+        message_token_cap=message_token_cap,
+        do_sample=True,
+        temperature=temperature,
+    )
 
-    turn_schedule: Tuple[Role, ...] = ("A", "B", "A", "B")
-    for role in turn_schedule:
-        turn_prompts: List[str] = []
-        for i, p in enumerate(batch):
-            prem = p.agent_a.text if role == "A" else p.agent_b.text
-            prior = [(r, txt) for (r, _ids, txt) in episodes_turns[i]]
-            turn_prompts.append(format_game_message_prompt(role, prem, p.query_text, prior))
+    total_msgs = sum(len(ep) for ep in episodes_turns)
+    reencode_violations = sum(
+        1 for ep in episodes_turns for m in ep if not m.reencode_matches
+    )
+    reencode_violation_rate = reencode_violations / max(total_msgs, 1)
 
-        gen_batch = generate_message_batch(
-            lm=policy.lm,
-            tokenizer=tokenizer,
-            prompts=turn_prompts,
-            answer_ids=policy.answer_ids,
-            max_new_tokens=message_token_cap,
-            do_sample=True,
-            temperature=temperature,
-        )
-        for i, (tids, clean_txt) in enumerate(gen_batch):
-            episodes_turns[i].append((role, tids, clean_txt))
-
-    # Build 2B tokenized trajectories (A then B for each episode) with exact emitted-action masks
     trajs = []
     gold_indices: List[int] = []
+    sampled_own_lps_ordered: List[float] = []
+
     for i, p in enumerate(batch):
+        ep = episodes_turns[i]
         trajs.append(
-            build_tokenized_agent_trajectory(
-                tokenizer, "A", p.agent_a.text, p.query_text, episodes_turns[i]
-            )
+            build_tokenized_agent_trajectory(tokenizer, "A", p.agent_a.text, p.query_text, ep)
         )
+        for m in ep:
+            if m.sender == "A":
+                sampled_own_lps_ordered.extend(m.sampled_token_logprobs)
+
         trajs.append(
-            build_tokenized_agent_trajectory(
-                tokenizer, "B", p.agent_b.text, p.query_text, episodes_turns[i]
-            )
+            build_tokenized_agent_trajectory(tokenizer, "B", p.agent_b.text, p.query_text, ep)
         )
+        for m in ep:
+            if m.sender == "B":
+                sampled_own_lps_ordered.extend(m.sampled_token_logprobs)
+
         gold_indices.append(0 if p.label == "yes" else 1)
 
     n_views = len(trajs)
@@ -401,7 +437,6 @@ def _step_game_rl(
     shift_msg_mask = msg_mask[:, 1:]
     shift_prem_mask = prem_mask[:, 1:]
 
-    # Memory-efficient gathering on active message tokens only
     active_logits = shift_logits[shift_msg_mask]
     active_targets = shift_targets[shift_msg_mask]
     active_values = shift_values[shift_msg_mask]
@@ -412,7 +447,6 @@ def _step_game_rl(
     active_log_probs = F.log_softmax(active_logits, dim=-1)
     chosen_msg_lp = active_log_probs.gather(-1, active_targets.unsqueeze(-1)).squeeze(-1)
 
-    # Per-agent length-normalized policy gradient on message tokens
     msg_adv_flat = (active_rewards - active_values).detach()
     token_pg_grid = torch.zeros_like(shift_values)
     token_pg_grid[shift_msg_mask] = -(msg_adv_flat * chosen_msg_lp)
@@ -428,7 +462,9 @@ def _step_game_rl(
     # 3. Per-token KL penalty to frozen pretrained model (message tokens only) + drift metrics
     mean_kl_val = 0.0
     loss_kl = torch.tensor(0.0, device=device)
-    extra_metrics: Dict[str, float] = {}
+    extra_metrics: Dict[str, Any] = {
+        "reencode_violation_rate": reencode_violation_rate,
+    }
 
     if ref_lm is not None and (kl_coef > 0.0 or compute_drift_metrics):
         with torch.no_grad():
@@ -459,7 +495,7 @@ def _step_game_rl(
     if compute_drift_metrics:
         tot_m, parsed_m, own_m, epi_m = 0, 0, 0, 0
         for i, p in enumerate(batch):
-            transcript = [(r, txt) for (r, _ids, txt) in episodes_turns[i]]
+            transcript = [(m.sender, m.clean_text) for m in episodes_turns[i]]
             rep = evaluate_dialogue_messages(
                 transcript, p.agent_a.facts, p.agent_a.rules, p.agent_b.facts, p.agent_b.rules
             )
@@ -470,6 +506,12 @@ def _step_game_rl(
         extra_metrics["parsed_fact_rate"] = parsed_m / max(tot_m, 1)
         extra_metrics["own_entailed_share"] = own_m / max(parsed_m, 1) if parsed_m else 0.0
         extra_metrics["epistemic_entailed_share"] = epi_m / max(parsed_m, 1) if parsed_m else 0.0
+
+    if return_logprob_diagnostics:
+        extra_metrics["sampled_msg_logprobs"] = torch.tensor(
+            sampled_own_lps_ordered, dtype=torch.float32, device=device
+        )
+        extra_metrics["scored_msg_logprobs"] = chosen_msg_lp.detach()
 
     extra_metrics["mean_kl"] = mean_kl_val
     total_loss = loss_ans_pg + loss_msg_pg + loss_ans_val + loss_msg_val + loss_kl
@@ -485,13 +527,19 @@ def train_arm(
     token_counter: TokenCounter,
     output_dir: Optional[Path] = None,
 ) -> Tuple[PolicyWithBaseline, TrainRunSummary]:
-    """Train one arm for `cfg.total_episodes` problems with seeded reproducibility."""
+    """Train one arm for `cfg.total_episodes` problems with dropout disabled across all arms."""
     torch.manual_seed(cfg.seed)
     device = next(lm.parameters()).device
 
+    # Step 4 fix: disable dropout identically across ALL arms (S, S-trace, N, G-KL, G-free)
+    disable_model_dropout(lm)
     policy = PolicyWithBaseline(lm=lm, answer_ids=answer_ids, seed=cfg.seed).to(device)
+    if any(isinstance(m, nn.Dropout) and m.p != 0.0 for m in policy.modules()):
+        raise AssertionError("Dropout remained non-zero after disable_model_dropout.")
     policy.train()
+
     if ref_lm is not None:
+        disable_model_dropout(ref_lm)
         ref_lm.eval()
         for param in ref_lm.parameters():
             param.requires_grad_(False)
@@ -523,7 +571,7 @@ def train_arm(
         optimizer.zero_grad(set_to_none=True)
         log_this_step = ((step + 1) % cfg.log_every_steps == 0) or (step == num_steps - 1) or (step == 0)
 
-        extra: Dict[str, float] = {}
+        extra: Dict[str, Any] = {}
         if cfg.arm == "S":
             loss, acc = _step_supervised_direct(policy, tokenizer, batch, device)
         elif cfg.arm == "S-trace":
@@ -562,7 +610,8 @@ def train_arm(
                 episodes_seen=min((step + 1) * cfg.batch_size, len(problems)),
                 loss=float(loss.detach().item()),
                 train_accuracy=window_acc,
-                mean_kl=extra.get("mean_kl", 0.0),
+                mean_kl=float(extra.get("mean_kl", 0.0)),
+                reencode_violation_rate=extra.get("reencode_violation_rate"),
                 msg_perplexity=extra.get("msg_perplexity"),
                 premise_perplexity=extra.get("premise_perplexity"),
                 perplexity_ratio=extra.get("perplexity_ratio"),
