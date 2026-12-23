@@ -17,6 +17,7 @@ from emergent_inference.generator import generate_problem, load_gpt2_token_count
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVAL_DIR = REPO_ROOT / "data" / "eval"
 EXTERNAL_CACHE_PATH = REPO_ROOT / "data" / "external_cache" / "proofwriter_attnoneg_cwa.jsonl"
+LOCK_PATH = REPO_ROOT / "configs" / "lock.json"
 
 REQUIRED_PACKAGES = {
     "torch": "2.7.1",
@@ -131,15 +132,6 @@ def cmd_phase1(regenerate: bool = False) -> int:
     return 0 if res.passed else 1
 
 
-def _not_yet_implemented(phase_name: str) -> int:
-    print(
-        f"{phase_name} is gated and not yet implemented. "
-        "Each phase begins only after the previous phase gate is approved.",
-        file=sys.stderr,
-    )
-    return 2
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="emergent-inference",
@@ -153,8 +145,28 @@ def build_parser() -> argparse.ArgumentParser:
     p1 = sub.add_parser("phase1", help="Execute Phase 1 eval-set generation/check and BoW check.")
     p1.add_argument("--regenerate", action="store_true", help="Force regeneration of eval sets.")
 
-    for phase in ("phase2", "phase3", "phase4"):
-        sub.add_parser(phase, help=f"Execute {phase} pipeline.")
+    p2 = sub.add_parser("phase2", help="Execute Phase 2 baselines and depth-1 G-KL sweep.")
+    p2.add_argument("--device", default="auto", help="Device (`auto`, `mps`, `cuda`, `cpu`).")
+    p2.add_argument("--episodes", type=int, default=1200, help="Episodes for N and S baselines.")
+    p2.add_argument("--sweep-episodes", type=int, default=1200, help="Episodes for depth-1 KL sweep.")
+    p2.add_argument("--batch-size", type=int, default=16)
+    p2.add_argument("--lr-lm", type=float, default=3e-5)
+    p2.add_argument("--lr-value", type=float, default=1e-3)
+
+    plock = sub.add_parser("lock", help="Write pre-registration lock file configs/lock.json.")
+    plock.add_argument("--kl-coef", type=float, required=True)
+    plock.add_argument("--episodes", type=int, default=1500)
+    plock.add_argument("--batch-size", type=int, default=16)
+    plock.add_argument("--lr-lm", type=float, default=3e-5)
+    plock.add_argument("--lr-value", type=float, default=1e-3)
+
+    p3 = sub.add_parser("phase3", help="Execute Phase 3 full locked training across 5 seeds.")
+    p3.add_argument("--device", default="auto")
+    p3.add_argument("--no-resume", action="store_true")
+
+    p4 = sub.add_parser("phase4", help="Execute Phase 4 evaluation, drift plot, and RESULTS.md.")
+    p4.add_argument("--device", default="auto")
+    p4.add_argument("--eval-batch-size", type=int, default=32)
 
     return parser
 
@@ -165,7 +177,56 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check_env(strict=args.strict)
     if args.command == "phase1":
         return cmd_phase1(regenerate=args.regenerate)
-    return _not_yet_implemented(args.command)
+
+    # Lazy-import PyTorch phase runners so `check-env` and `phase1` stay zero-Torch-overhead.
+    from emergent_inference.evaluation import write_phase3_lock
+    from emergent_inference.phases import run_phase2, run_phase3, run_phase4
+
+    if args.command == "phase2":
+        summary = run_phase2(
+            repo_root=REPO_ROOT,
+            device_str=args.device,
+            episodes=args.episodes,
+            sweep_episodes=args.sweep_episodes,
+            batch_size=args.batch_size,
+            lr_lm=args.lr_lm,
+            lr_value=args.lr_value,
+        )
+        return 0 if summary["gate_checks"]["gate_passed"] else 1
+
+    if args.command == "lock":
+        lock_data = write_phase3_lock(
+            lock_path=LOCK_PATH,
+            eval_manifest_path=EVAL_DIR / "manifest.json",
+            chosen_kl_coef=args.kl_coef,
+            total_episodes_per_arm=args.episodes,
+            batch_size=args.batch_size,
+            lr_lm=args.lr_lm,
+            lr_value=args.lr_value,
+        )
+        print(f"Wrote pre-registration lock to {LOCK_PATH}:")
+        print(json.dumps(lock_data, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "phase3":
+        manifest = run_phase3(
+            repo_root=REPO_ROOT,
+            lock_path=LOCK_PATH,
+            device_str=args.device,
+            resume=not args.no_resume,
+        )
+        return 0 if manifest["all_finished"] else 1
+
+    if args.command == "phase4":
+        run_phase4(
+            repo_root=REPO_ROOT,
+            lock_path=LOCK_PATH,
+            device_str=args.device,
+            eval_batch_size=args.eval_batch_size,
+        )
+        return 0
+
+    return 2
 
 
 if __name__ == "__main__":

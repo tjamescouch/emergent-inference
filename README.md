@@ -36,10 +36,10 @@ make reproduce
 ## Phase Status
 
 - [x] **Phase 0:** Repo skeleton, pinned environment, `make reproduce` entry point, [docs/RELATED.md](docs/RELATED.md), external benchmark & base model verification
-- [x] **Phase 1:** Generator, forward-chaining solver, two-chain splitter, template parser, property tests, bag-of-words artefact check, locked evaluation sets *(awaiting Gate 1 sign-off & Mac Studio compute clearance)*
-- [ ] **Phase 2:** Baseline `P`, seed-0 `N` and `S`, depth-1 `G-KL` KL-coefficient sweep
-- [ ] **Phase 3:** Pre-registration lock commit + full 6-arm $\times$ 5-seed training (depths 1–3)
-- [ ] **Phase 4:** Full evaluation, drift & message-shuffle checks, [docs/RESULTS.md](docs/RESULTS.md)
+- [x] **Phase 1:** Generator, forward-chaining solver, two-chain splitter, template parser, property tests, bag-of-words artefact check, locked evaluation sets
+- [ ] **Phase 2:** Baseline `P`, seed-0 `N` and `S`, depth-1 `G-KL` KL-coefficient sweep *(code & CPU rehearsal complete; awaiting Mac Studio MPS clearance to execute)*
+- [ ] **Phase 3:** Pre-registration lock commit + full 6-arm $\times$ 5-seed training (depths 1–3) *(runner & lock verification implemented and CPU-rehearsed)*
+- [ ] **Phase 4:** Full evaluation, drift & message-shuffle checks, [docs/RESULTS.md](docs/RESULTS.md) *(evaluator, drift plot, and report generator implemented and CPU-rehearsed)*
 
 ## License & Third-Party Attributions
 
