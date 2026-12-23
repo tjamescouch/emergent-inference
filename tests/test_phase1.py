@@ -170,7 +170,16 @@ def test_generator_determinism_split_depth_and_mirror_symmetry(family: str, dept
         if depth <= 3:
             assert counter(p1.derivation_text) <= DEFAULT_CONFIG.scratchpad_token_cap
 
-        # Exact solver verification
+        # Exact solver verification (including v2 first-half intermediate entailment assertions)
+        k = 0 if depth == 1 else (depth + 1) // 2
+        sup_mid_res = forward_chain(p1.first_half.facts, p1.first_half.rules, p1.intermediate_fact)
+        assert sup_mid_res.entailed is True
+        assert sup_mid_res.depth == k
+        assert p1.unsupported_intermediate_fact is not None
+        assert not forward_chain(
+            p1.first_half.facts, p1.first_half.rules, p1.unsupported_intermediate_fact
+        ).entailed
+
         assert not forward_chain(p1.agent_a.facts, p1.agent_a.rules, p1.query).entailed
         assert not forward_chain(p1.agent_b.facts, p1.agent_b.rules, p1.query).entailed
         full = forward_chain(p1.all_facts, p1.all_rules, p1.query)

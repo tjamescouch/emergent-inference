@@ -6,7 +6,7 @@ This repository implements the pre-registered experimental protocol in [docs/PLA
 
 ## Experimental Overview
 
-- **Game:** Two weight-sharing copies of a small pretrained causal LM each receive half of a positive Horn-clause problem with two candidate chains (`chain 1`, `chain 2`) to a `yes`/`no` query. Because each half independently selects chain 1 or chain 2 with probability 0.5 (with randomized entity/attribute names and randomized first-half assignment), the Bayes-optimal single-agent accuracy is **50%**. Agents exchange 4 short messages (2 rounds, $\le 12$ tokens per message; $\le 24$ outgoing tokens per agent vs. $\ge 80$ premise tokens) before both emit `yes` or `no` for a shared reward ($1$ iff both are correct).
+- **Game (Generator v2):** Two weight-sharing copies of a small pretrained causal LM each receive half of a positive Horn-clause problem with two candidate chains (`chain 1`, `chain 2`) to a `yes`/`no` query. Both halves hold the rules of **both** chains, while each half's fair coin picks which chain its facts support (the other chain is a single-fact near miss reassigned to another entity, alongside firing and near-firing query-entity distractors, closing word-lookup and dangling-antecedent shortcuts). The Bayes-optimal single-agent accuracy is **50%**. Agents exchange 4 short messages (2 rounds, $\le 12$ tokens per message; $\le 24$ outgoing tokens per agent vs. $\ge 80$ premise tokens) before both emit `yes` or `no`.
 - **Arms (equal problem budget, 5 seeds each):**
   - `P`: Pretrained base model (no training)
   - `N`: No-communication RL (messages blanked; verifies 50% split floor)
@@ -43,7 +43,7 @@ make reproduce
 ## Phase Status
 
 - [x] **Phase 0:** Repo skeleton, pinned environment, `make reproduce` entry point, [docs/RELATED.md](docs/RELATED.md), external benchmark & base model verification
-- [x] **Phase 1:** Generator, forward-chaining solver, two-chain splitter, template parser, property tests, bag-of-words artefact check, locked evaluation sets
+- [ ] **Phase 1:** Generator v2, forward-chaining solver, near-miss splitter, template parser, property tests, bag-of-words check, relational shortcut battery (`tests/test_shortcuts.py`), and regenerated v2 evaluation sets *(awaiting Gate 1 review)*
 - [ ] **Phase 2:** Baseline `P`, seed-0 `N` and `S`, depth-1 `G-KL` KL-coefficient sweep *(code & CPU rehearsal complete; awaiting Mac Studio MPS clearance to execute)*
 - [ ] **Phase 3:** Pre-registration lock commit + full 6-arm $\times$ 5-seed training (depths 1–3) *(runner & lock verification implemented and CPU-rehearsed)*
 - [ ] **Phase 4:** Full evaluation, drift & message-shuffle checks, [docs/RESULTS.md](docs/RESULTS.md) *(evaluator, drift plot, and report generator implemented and CPU-rehearsed)*

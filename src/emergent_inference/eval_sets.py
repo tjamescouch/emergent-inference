@@ -216,10 +216,24 @@ def generate_all_eval_sets(
     external_cache_jsonl: Path,
     per_set_count: int = 300,
     token_counter: TokenCounter | None = None,
+    preserve_existing_external: bool = True,
 ) -> Dict[str, Any]:
     """Generate all four locked evaluation sets and write `manifest.json` with SHA-256 hashes."""
     counter = token_counter if token_counter is not None else load_gpt2_token_counter()
     eval_dir.mkdir(parents=True, exist_ok=True)
+
+    external_path = eval_dir / "external.jsonl"
+    if preserve_existing_external and external_path.exists():
+        external_rows = [
+            json.loads(line)
+            for line in external_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    else:
+        external_rows = _build_external_proofwriter_set(
+            cache_jsonl=external_cache_jsonl,
+            total_count=per_set_count,
+        )
 
     specs = {
         "in_distribution": _generate_balanced_internal_set(
@@ -243,18 +257,16 @@ def generate_all_eval_sets(
             template_family="reworded",
             token_counter=counter,
         ),
-        "external": _build_external_proofwriter_set(
-            cache_jsonl=external_cache_jsonl,
-            total_count=per_set_count,
-        ),
+        "external": external_rows,
     }
 
-    manifest: Dict[str, Any] = {"sets": {}}
+    manifest: Dict[str, Any] = {"generator_version": "v2", "sets": {}}
     for name, rows in specs.items():
         out_path = eval_dir / f"{name}.jsonl"
-        with out_path.open("w", encoding="utf-8") as f:
-            for row in rows:
-                f.write(json.dumps(row, sort_keys=True) + "\n")
+        if not (name == "external" and preserve_existing_external and out_path.exists()):
+            with out_path.open("w", encoding="utf-8") as f:
+                for row in rows:
+                    f.write(json.dumps(row, sort_keys=True) + "\n")
 
         yes_count = sum(1 for r in rows if r["label"] == "yes")
         depth_counts: dict[str, int] = defaultdict(int)
@@ -269,6 +281,14 @@ def generate_all_eval_sets(
             "depth_counts": dict(sorted(depth_counts.items())),
             "sha256": sha256_file(out_path),
         }
+
+    # Record exact lookback reference curve on the regenerated `deeper` set
+    from emergent_inference.shortcuts import score_truncated_lookback
+
+    deeper_probs = [SplitProblem.from_json_dict(r) for r in specs["deeper"]]
+    manifest["deeper_lookback_reference"] = {
+        str(s): round(score_truncated_lookback(deeper_probs, steps=s), 4) for s in range(0, 6)
+    }
 
     manifest_path = eval_dir / "manifest.json"
     with manifest_path.open("w", encoding="utf-8") as f:
