@@ -1,0 +1,65 @@
+-- models/emergent_game.sel: Six-arm emergent-inference objective in Selection Calculus.
+--
+-- Architecture: `r2_08` (`ALiBi + RMSNorm + SwiGLU`) from `bigbabytalk`, using analytic
+-- ALiBi distance slopes so any context window `L` (e.g. L = 384 or 512 for full solo
+-- scratchpad evaluation, L = 64 for fast CPU conformance checks) compiles without
+-- learned positional-embedding shape changes.
+--
+-- Credit assignment across fixed-length `[B, L]` windows:
+--   - `MsgMask` (`m_msg`): acting agent's emitted message tokens (clipped policy-gradient
+--     surrogate + `BETA` * non-negative Schulman reverse-KL to frozen reference `RefNLL`).
+--   - `AnsMask` (`m_ans`): acting agent's constrained answer token under shared-reward RL
+--     (clipped policy-gradient surrogate with ZERO KL penalty).
+--   - `SftMask` (`m_sft`): cross-entropy tokens for supervised arms (`S`, `S-trace`) and
+--     for the split-learning-signal answer cross-entropy mode.
+--   - Partner messages, headers, and prompt tokens carry `0` in all three masks.
+
+Dtr = data(Xtr, Ytr, OldNLL, RefNLL, Adv, MsgMask, AnsMask, SftMask)
+Dte = data(Xte, Yte)
+
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)
+slope[h: 0..NH-1] = 2 ^ (-8 * (h + 1) / NH)
+alibi[h, i, j] = M[i, j] + sqrt(DK) * slope[h] * relu(pos[i] - pos[j])
+
+rms(x)          = x / sqrt(mean(x * x) + 1e-5)
+silu(u)         = u * sigmoid(u)
+clip(u, lo, hi) = lo + relu(u - lo) - relu(u - hi)
+max2(u, v)      = u + relu(v - u)
+
+embed(v, d) ? Em[v, d] = \x. Em[x]
+
+attn(dm, dk, nh) ? Wq[nh, dk, dm], Wk[nh, dk, dm], Wv[nh, dk, dm], Wo[nh, dm, dk] = \xs. y
+  where q[h, i] = Wq[h] rms(xs[i]),
+        k[h, j] = Wk[h] rms(xs[j]),
+        v[h, j] = Wv[h] rms(xs[j]),
+        y[i] = xs[i] + +[h: 0..nh-1] Wo[h] E[j ~ %[j; sqrt(dk)] (alibi[h, i, j] - q[h, i] . k[h, j])] v[h, j]
+
+ffn(dm, dhg) ? Wg[dhg, dm], bg[dhg], Wu[dhg, dm], bu[dhg], W2[dm, dhg], b2[dm] =
+  map(\x. (\nx. x + W2 (silu(Wg nx + bg) * (Wu nx + bu)) + b2) (rms(x)))
+out(dm, v) ? Wo[v, dm] = map(\x. Wo rms(x))
+
+block(dm, dk, nh, dh) = attn(dm, dk, nh) >> ffn(dm, dh)
+net = embed(V, DM) >> (block(DM, DK, NH, DHG) ** NL) >> out(DM, V)
+
+kl_tok(nll, rnll) = exp(clip(nll - rnll, 0 - 10, 10)) - (nll - rnll) - 1
+pg_surr(nll, onll, a) =
+  (\r. max2(0 - r * a, 0 - clip(r, 1 - EPS, 1 + EPS) * a))
+  (exp(clip(onll - nll, 0 - 10, 10)))
+
+fit = @ E[(x, y, onll, rnll, adv, m_msg, m_ans, m_sft) ~ Dtr]
+  +[i] (m_msg[i] * (pg_surr(nll[i], onll[i], adv[i]) + BETA * kl_tok(nll[i], rnll[i]))
+      + m_ans[i] * pg_surr(nll[i], onll[i], adv[i])
+      + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+fit via adam(0.0001, 1) batch 16 measure 16
+
+game_obj = E[(x, y, onll, rnll, adv, m_msg, m_ans, m_sft) ~ Dtr]
+  +[i] (m_msg[i] * (pg_surr(nll[i], onll[i], adv[i]) + BETA * kl_tok(nll[i], rnll[i]))
+      + m_ans[i] * pg_surr(nll[i], onll[i], adv[i])
+      + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+
+tok_loss = E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i]) / L

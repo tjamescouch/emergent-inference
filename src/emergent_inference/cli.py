@@ -1,4 +1,4 @@
-"""Command-line entry point invoked by `make reproduce` and phase targets."""
+"""Command-line entry point for both Stream 1 (PyTorch) and Stream 2 (`sel` / `sel2metal`)."""
 
 from __future__ import annotations
 
@@ -11,8 +11,12 @@ import sys
 
 from emergent_inference.artefact_check import run_bow_artefact_check
 from emergent_inference.config import DEFAULT_CONFIG
-from emergent_inference.eval_sets import generate_all_eval_sets, sha256_file
+from emergent_inference.eval_sets import generate_all_eval_sets, load_eval_set, sha256_file
 from emergent_inference.generator import generate_problem, load_gpt2_token_counter
+from emergent_inference.shortcuts import (
+    report_external_proofwriter_shortcuts,
+    run_shortcut_battery,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVAL_DIR = REPO_ROOT / "data" / "eval"
@@ -31,7 +35,7 @@ REQUIRED_PACKAGES = {
 
 
 def cmd_check_env(strict: bool = False) -> int:
-    """Inspect installed package versions using importlib.metadata (no heavy imports)."""
+    """Inspect installed package versions and optional `sel2metal` compiler availability."""
     print(f"Python: {platform.python_version()} ({sys.executable})")
     mismatches = []
     for pkg, pinned in REQUIRED_PACKAGES.items():
@@ -43,6 +47,14 @@ def cmd_check_env(strict: bool = False) -> int:
         if installed == "MISSING" or (strict and installed != pinned):
             mismatches.append((pkg, pinned, installed))
         print(f"  {pkg:15s} {installed:10s} [{status}]")
+
+    from emergent_inference.sel_stream import find_sel2metal_binary
+
+    try:
+        s2m_bin = find_sel2metal_binary()
+        print(f"  {'sel2metal':15s} {'READY':10s} [{s2m_bin}]")
+    except FileNotFoundError:
+        print(f"  {'sel2metal':15s} {'NOT FOUND':10s} [optional for Stream 2]")
 
     cfg = DEFAULT_CONFIG
     print(
@@ -58,12 +70,12 @@ def cmd_check_env(strict: bool = False) -> int:
 
 
 def cmd_phase1(regenerate: bool = False) -> int:
-    """Execute Phase 1: generate/verify locked eval sets and run 3,000-problem BoW artefact check."""
+    """Execute Phase 1: generate/verify v2 eval sets, 3,000-problem BoW check, and shortcut battery."""
     counter = load_gpt2_token_counter()
     manifest_path = EVAL_DIR / "manifest.json"
 
     if regenerate or not manifest_path.exists():
-        print("Generating the four evaluation sets in data/eval/ ...")
+        print("Generating evaluation sets in data/eval/ (Generator v2, preserving external) ...")
         manifest = generate_all_eval_sets(
             eval_dir=EVAL_DIR,
             external_cache_jsonl=EXTERNAL_CACHE_PATH,
@@ -129,44 +141,122 @@ def cmd_phase1(regenerate: bool = False) -> int:
         f"  Gate check (<= 2.00 pts from 50.00%): "
         f"{'PASS' if res.passed else 'FAIL'} (max dev {res.max_deviation_from_chance * 100:.2f} pts)"
     )
-    return 0 if res.passed else 1
+
+    print("\nRunning Phase 1 Shortcut Battery (2,000 v2 problems per depth & family)...")
+    all_shortcuts_ok = True
+    for family in ("train", "reworded"):
+        for depth in (1, 2, 3, 4, 5):
+            sample_probs = [
+                generate_problem(
+                    seed=500_000 + (0 if family == "train" else 200_000) + depth * 10_000 + idx,
+                    depth=depth,
+                    template_family=family,  # type: ignore[arg-type]
+                    token_counter=counter,
+                )
+                for idx in range(2000)
+            ]
+            rep = run_shortcut_battery(sample_probs, depth=depth)
+            all_shortcuts_ok = all_shortcuts_ok and rep.passed_gate
+            lb_str = " ".join(f"s{k}={v*100:4.1f}%" for k, v in rep.lookback_by_steps.items())
+            print(
+                f"  [{family:8s} d={depth}] wl=({rep.word_lookup_a_acc*100:4.1f}%,{rep.word_lookup_b_acc*100:4.1f}%) "
+                f"dang={rep.dangling_antecedent_acc*100:4.1f}% "
+                f"cnt=({rep.count_whole_acc*100:4.1f}%,{rep.count_a_acc*100:4.1f}%,{rep.count_b_acc*100:4.1f}%) "
+                f"| {lb_str} [{'PASS' if rep.passed_gate else 'FAIL'}]"
+            )
+
+    ext_path = EVAL_DIR / "external.jsonl"
+    if ext_path.exists():
+        ext_rep = report_external_proofwriter_shortcuts(load_eval_set(ext_path))
+        print("\nExternal ProofWriter diagnostic shortcut report (no gate):", json.dumps(ext_rep))
+
+    if "deeper_lookback_reference" in manifest:
+        print("Deeper 3-step lookback reference on locked set:", manifest["deeper_lookback_reference"].get("3"))
+
+    return 0 if (res.passed and all_shortcuts_ok) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="emergent-inference",
-        description="Reproduction CLI for the Emergent Inference experiment.",
+        description="CLI for Stream 1 (PyTorch) and Stream 2 (Selection Calculus / sel2metal).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_env = sub.add_parser("check-env", help="Verify Python and pinned package metadata.")
-    p_env.add_argument("--strict", action="store_true", help="Fail on exact version mismatch.")
+    p_env = sub.add_parser("check-env", help="Verify Python packages and sel2metal binary.")
+    p_env.add_argument("--strict", action="store_true")
 
-    p1 = sub.add_parser("phase1", help="Execute Phase 1 eval-set generation/check and BoW check.")
-    p1.add_argument("--regenerate", action="store_true", help="Force regeneration of eval sets.")
+    p1 = sub.add_parser("phase1", help="Run Phase 1 eval-set hash verification, BoW, and shortcut battery.")
+    p1.add_argument("--regenerate", action="store_true")
 
-    p2 = sub.add_parser("phase2", help="Execute Phase 2 baselines and depth-1 G-KL sweep.")
-    p2.add_argument("--device", default="auto", help="Device (`auto`, `mps`, `cuda`, `cpu`).")
-    p2.add_argument("--episodes", type=int, default=1200, help="Episodes for N and S baselines.")
-    p2.add_argument("--sweep-episodes", type=int, default=1200, help="Episodes for depth-1 KL sweep.")
+    # Stream 1 (Python / PyTorch) commands
+    pth = sub.add_parser("throughput", help="Time N game-RL steps on Stream 1 (PyTorch).")
+    pth.add_argument("--device", default="auto")
+    pth.add_argument("--steps", type=int, default=100)
+    pth.add_argument("--batch-size", type=int, default=16)
+    pth.add_argument("--reward-mode", choices=("shared_binary", "split_ce_prob"), default="shared_binary")
+
+    ppil = sub.add_parser("pilot", help="Run Stream 1 depth-1 budget ladder (seed 0).")
+    ppil.add_argument("--device", default="auto")
+    ppil.add_argument("--budgets", default="1200,12000,120000")
+    ppil.add_argument("--batch-size", type=int, default=16)
+    ppil.add_argument("--kl-coef", type=float, default=0.05)
+    ppil.add_argument("--reward-mode", choices=("shared_binary", "split_ce_prob"), default="shared_binary")
+
+    p2 = sub.add_parser("phase2", help="Run Stream 1 Phase 2 baselines and depth-1 G-KL sweep.")
+    p2.add_argument("--device", default="auto")
+    p2.add_argument("--episodes", type=int, default=1200)
+    p2.add_argument("--sweep-episodes", type=int, default=1200)
     p2.add_argument("--batch-size", type=int, default=16)
     p2.add_argument("--lr-lm", type=float, default=3e-5)
     p2.add_argument("--lr-value", type=float, default=1e-3)
+    p2.add_argument("--reward-mode", choices=("shared_binary", "split_ce_prob"), default="shared_binary")
+    p2.add_argument("--depths", default="1,2,3")
 
     plock = sub.add_parser("lock", help="Write pre-registration lock file configs/lock.json.")
     plock.add_argument("--kl-coef", type=float, required=True)
-    plock.add_argument("--episodes", type=int, default=1500)
+    plock.add_argument("--episodes", type=int, default=1200)
     plock.add_argument("--batch-size", type=int, default=16)
     plock.add_argument("--lr-lm", type=float, default=3e-5)
     plock.add_argument("--lr-value", type=float, default=1e-3)
+    plock.add_argument("--reward-mode", choices=("shared_binary", "split_ce_prob"), default="shared_binary")
+    plock.add_argument("--depths", default="1,2,3")
+    plock.add_argument("--min-deeper-abs", type=float, default=None)
 
-    p3 = sub.add_parser("phase3", help="Execute Phase 3 full locked training across 5 seeds.")
+    p3 = sub.add_parser("phase3", help="Run Stream 1 Phase 3 full locked training across 5 seeds.")
     p3.add_argument("--device", default="auto")
     p3.add_argument("--no-resume", action="store_true")
 
-    p4 = sub.add_parser("phase4", help="Execute Phase 4 evaluation, drift plot, and RESULTS.md.")
+    p4 = sub.add_parser("phase4", help="Run Stream 1 Phase 4 evaluation, drift plot, and RESULTS.md.")
     p4.add_argument("--device", default="auto")
     p4.add_argument("--eval-batch-size", type=int, default=32)
+
+    # Stream 2 (`sel` / `sel2metal` / `bigbabytalk` `r2_08`) commands
+    psel_c = sub.add_parser("sel-compile", help="Compile models/emergent_game.sel to standalone Metal shader.")
+    psel_c.add_argument("--preset", choices=("tiny", "large_4m", "max_70m"), default="max_70m")
+    psel_c.add_argument("--precision", choices=("f32", "df64"), default="f32")
+    psel_c.add_argument("--out", default=str(REPO_ROOT / "runs" / "sel" / "emergent_game.metal"))
+
+    psel_t = sub.add_parser("sel-throughput", help="Time game-RL steps on Stream 2 (`sel2metal`).")
+    psel_t.add_argument("--preset", choices=("tiny", "large_4m", "max_70m"), default="tiny")
+    psel_t.add_argument("--backend", choices=("cpu", "metal-f32", "metal-df64", "auto"), default="metal-f32")
+    psel_t.add_argument("--steps", type=int, default=10)
+    psel_t.add_argument("--batch-size", type=int, default=16)
+    psel_t.add_argument("--reward-mode", choices=("shared_binary", "split_ce_prob"), default="shared_binary")
+    psel_t.add_argument("--ckpt", default=None, help="Optional bigbabytalk .npz checkpoint path.")
+
+    psel_r = sub.add_parser("sel-run", help="Execute full 6-arm Stream 2 (`sel` / `sel2metal`) study.")
+    psel_r.add_argument("--ckpt", default=None, help="Path to bigbabytalk r2_08 .npz checkpoint.")
+    psel_r.add_argument("--preset", choices=("tiny", "large_4m", "max_70m"), default="max_70m")
+    psel_r.add_argument("--backend", choices=("cpu", "metal-f32", "metal-df64", "auto"), default="metal-f32")
+    psel_r.add_argument("--episodes", type=int, default=1200)
+    psel_r.add_argument("--batch-size", type=int, default=16)
+    psel_r.add_argument("--seeds", type=int, default=5)
+    psel_r.add_argument("--kl-coef", type=float, default=0.05)
+    psel_r.add_argument("--lr", type=float, default=1e-4)
+    psel_r.add_argument("--reward-mode", choices=("shared_binary", "split_ce_prob"), default="shared_binary")
+    psel_r.add_argument("--depths", default="1,2,3")
+    psel_r.add_argument("--skip-step0-gate", action="store_true")
 
     return parser
 
@@ -178,11 +268,86 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "phase1":
         return cmd_phase1(regenerate=args.regenerate)
 
-    # Lazy-import PyTorch phase runners so `check-env` and `phase1` stay zero-Torch-overhead.
+    if args.command == "sel-compile":
+        from emergent_inference.sel_stream import SEL_PRESETS, compile_emergent_sel_to_metal
+
+        info = compile_emergent_sel_to_metal(
+            out_metal_path=Path(args.out),
+            spec=SEL_PRESETS[args.preset],
+            precision=args.precision,
+        )
+        print(json.dumps(info, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "sel-throughput":
+        from emergent_inference.sel_stream import run_sel_throughput_benchmark
+
+        info = run_sel_throughput_benchmark(
+            preset=args.preset,
+            backend=args.backend,
+            steps=args.steps,
+            batch_size=args.batch_size,
+            reward_mode=args.reward_mode,
+            ckpt_path=Path(args.ckpt) if args.ckpt else None,
+        )
+        print(json.dumps(info, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "sel-run":
+        from emergent_inference.sel_stream import run_sel_full_pipeline
+
+        depths = tuple(int(x.strip()) for x in args.depths.split(",") if x.strip())
+        res = run_sel_full_pipeline(
+            repo_root=REPO_ROOT,
+            ckpt_path=Path(args.ckpt) if args.ckpt else None,
+            preset=args.preset,
+            backend=args.backend,
+            episodes=args.episodes,
+            batch_size=args.batch_size,
+            num_seeds=args.seeds,
+            kl_coef=args.kl_coef,
+            lr=args.lr,
+            reward_mode=args.reward_mode,
+            depths=depths,
+            enforce_step0_gate=not args.skip_step0_gate,
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res.get("step0_passed", False) else 1
+
     from emergent_inference.evaluation import write_phase3_lock
-    from emergent_inference.phases import run_phase2, run_phase3, run_phase4
+    from emergent_inference.phases import (
+        run_depth1_pilot_ladder,
+        run_phase2,
+        run_phase3,
+        run_phase4,
+        run_pytorch_throughput_benchmark,
+    )
+
+    if args.command == "throughput":
+        info = run_pytorch_throughput_benchmark(
+            device_str=args.device,
+            steps=args.steps,
+            batch_size=args.batch_size,
+            reward_mode=args.reward_mode,
+        )
+        print(json.dumps(info, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "pilot":
+        budgets = tuple(int(x.strip()) for x in args.budgets.split(",") if x.strip())
+        res = run_depth1_pilot_ladder(
+            repo_root=REPO_ROOT,
+            device_str=args.device,
+            budgets=budgets,
+            batch_size=args.batch_size,
+            kl_coef=args.kl_coef,
+            reward_mode=args.reward_mode,
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if not res["stalled"] else 1
 
     if args.command == "phase2":
+        depths = tuple(int(x.strip()) for x in args.depths.split(",") if x.strip())
         summary = run_phase2(
             repo_root=REPO_ROOT,
             device_str=args.device,
@@ -191,10 +356,13 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             lr_lm=args.lr_lm,
             lr_value=args.lr_value,
+            reward_mode=args.reward_mode,
+            train_depths=depths,
         )
         return 0 if summary["gate_checks"]["gate_passed"] else 1
 
     if args.command == "lock":
+        depths = tuple(int(x.strip()) for x in args.depths.split(",") if x.strip())
         lock_data = write_phase3_lock(
             lock_path=LOCK_PATH,
             eval_manifest_path=EVAL_DIR / "manifest.json",
@@ -203,6 +371,9 @@ def main(argv: list[str] | None = None) -> int:
             batch_size=args.batch_size,
             lr_lm=args.lr_lm,
             lr_value=args.lr_value,
+            reward_mode=args.reward_mode,
+            train_depths=depths,
+            min_deeper_abs_accuracy=args.min_deeper_abs,
         )
         print(f"Wrote pre-registration lock to {LOCK_PATH}:")
         print(json.dumps(lock_data, indent=2, sort_keys=True))

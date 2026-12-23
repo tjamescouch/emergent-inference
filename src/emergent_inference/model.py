@@ -1,16 +1,18 @@
-"""Causal LM policy wrapper, view-conditioned value baseline, and constrained generation."""
+"""Causal LM policy wrapper, view-conditioned value baseline, dropout control, and generation."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import gc
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import nn
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizerBase
+
+from emergent_inference.prompts import GeneratedMessage, Role
 
 
 def resolve_device(requested: str = "auto") -> torch.device:
@@ -34,6 +36,27 @@ def release_accelerator_memory() -> None:
             torch.mps.empty_cache()
         except Exception:
             pass
+
+
+def disable_model_dropout(model: nn.Module) -> None:
+    """Set all dropout probabilities to 0.0 so train-mode scoring matches rollout sampling exactly."""
+    cfg = getattr(model, "config", None)
+    if cfg is not None:
+        for attr in (
+            "resid_pdrop",
+            "embd_pdrop",
+            "attn_pdrop",
+            "summary_first_dropout",
+            "attention_dropout",
+            "hidden_dropout_prob",
+            "attention_probs_dropout_prob",
+        ):
+            if hasattr(cfg, attr):
+                setattr(cfg, attr, 0.0)
+
+    for module in model.modules():
+        if isinstance(module, nn.Dropout):
+            module.p = 0.0
 
 
 @dataclass(frozen=True)
@@ -62,7 +85,6 @@ def resolve_answer_token_ids(tokenizer: PreTrainedTokenizerBase) -> AnswerTokenI
     if cache_key in _ANSWER_IDS_CACHE:
         return _ANSWER_IDS_CACHE[cache_key]
 
-    # Identify all single tokens containing a newline so message generation stops cleanly at EOL.
     nl_ids: List[int] = []
     for tok_id in range(len(tokenizer)):
         decoded = tokenizer.decode([tok_id])
@@ -93,7 +115,7 @@ class CausalValueBaseline(nn.Module):
             self.fc1.weight.normal_(0.0, 0.02, generator=gen)
             self.fc1.bias.zero_()
             self.fc2.weight.zero_()
-            self.fc2.bias.fill_(0.5)  # initialize baseline at 50% chance win rate
+            self.fc2.bias.fill_(0.5)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.fc2(torch.tanh(self.fc1(hidden_states))).squeeze(-1)
@@ -109,6 +131,7 @@ class PolicyWithBaseline(nn.Module):
         seed: int = 0,
     ) -> None:
         super().__init__()
+        disable_model_dropout(lm)
         self.lm = lm
         self.answer_ids = answer_ids
         hidden_size = getattr(lm.config, "hidden_size", getattr(lm.config, "n_embd", None))
@@ -121,12 +144,6 @@ class PolicyWithBaseline(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Run one causal pass returning `(logits [B, T, V], values [B, T])`.
-
-        `values[:, pos]` is computed from `hidden_states[:, pos].detach()`, which depends ONLY on
-        `input_ids[:, :pos + 1]`—making it a strictly unbiased baseline for the action sampled from
-        `logits[:, pos, :]` (token at `pos + 1`).
-        """
         outputs = self.lm(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -153,6 +170,7 @@ def load_tokenizer(model_id_or_path: str) -> PreTrainedTokenizerBase:
 
 def load_pretrained_lm(model_id_or_path: str, device: torch.device) -> PreTrainedModel:
     model = AutoModelForCausalLM.from_pretrained(model_id_or_path)
+    disable_model_dropout(model)
     model.to(device)
     return model
 
@@ -161,28 +179,31 @@ def load_pretrained_lm(model_id_or_path: str, device: torch.device) -> PreTraine
 def generate_message_batch(
     lm: PreTrainedModel,
     tokenizer: PreTrainedTokenizerBase,
-    prompts: Sequence[str],
+    prompts: Sequence[Union[str, Sequence[int]]],
     answer_ids: AnswerTokenIds,
+    sender_role: Role = "A",
     max_new_tokens: int = 12,
     do_sample: bool = True,
     temperature: float = 1.0,
     generator: Optional[torch.Generator] = None,
-) -> List[Tuple[List[int], str]]:
-    """Autoregressively generate up to `max_new_tokens` single-line message tokens per prompt.
+) -> List[GeneratedMessage]:
+    """Autoregressively generate up to `max_new_tokens` message tokens per prompt.
 
-    Suppresses newline/EOS on step 0 so messages contain at least 1 token, then stops each sample
-    as soon as a newline-bearing token or EOS is sampled (excluding the newline token itself so the
-    transcript retains exact single-line formatting).
+    Accepts either raw strings or exact pre-spliced token-ID sequences `Sequence[int]` and returns
+    `GeneratedMessage` objects retaining the single canonical `token_ids` sequence alongside
+    raw/clean text, round-trip re-encode parity flag, and exact unmodified log-probabilities.
     """
     device = next(lm.parameters()).device
     was_training = lm.training
     lm.eval()
 
-    encoded = [tokenizer.encode(p, add_special_tokens=False) for p in prompts]
+    encoded: List[List[int]] = [
+        list(tokenizer.encode(p, add_special_tokens=False)) if isinstance(p, str) else list(p)
+        for p in prompts
+    ]
     batch_size = len(encoded)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else answer_ids.eos_id
 
-    # Left-pad prompts so the last column `-1` aligns across the batch for KV-cached decoding.
     max_prompt_len = max(len(x) for x in encoded)
     input_ids = torch.full((batch_size, max_prompt_len), pad_id, dtype=torch.long, device=device)
     attention_mask = torch.zeros((batch_size, max_prompt_len), dtype=torch.long, device=device)
@@ -195,12 +216,11 @@ def generate_message_batch(
     nl_set = set(answer_ids.newline_ids) | {answer_ids.eos_id}
 
     generated_tokens: List[List[int]] = [[] for _ in range(batch_size)]
+    sampled_lps: List[List[float]] = [[] for _ in range(batch_size)]
     finished = [False] * batch_size
     past_key_values = None
     cur_input = input_ids
     cur_mask = attention_mask
-
-    # Position IDs accounting for left padding
     position_ids = (cur_mask.cumsum(dim=-1) - 1).clamp(min=0)
 
     for step in range(max_new_tokens):
@@ -214,49 +234,60 @@ def generate_message_batch(
             use_cache=True,
         )
         past_key_values = out.past_key_values
-        next_logits = out.logits[:, -1, :].clone()
+        raw_logits = out.logits[:, -1, :]
+        # Record unmodified full-vocab log_softmax so tests can compare directly with scored forward pass
+        unmasked_log_probs = F.log_softmax(raw_logits, dim=-1)
 
+        sampling_logits = raw_logits.clone()
         if step == 0:
             if nl_tensor.numel() > 0:
-                next_logits.index_fill_(1, nl_tensor, -1e9)
-            next_logits[:, answer_ids.eos_id] = -1e9
+                sampling_logits.index_fill_(1, nl_tensor, -1e9)
+            sampling_logits[:, answer_ids.eos_id] = -1e9
 
         if do_sample:
-            probs = F.softmax(next_logits / max(temperature, 1e-5), dim=-1)
+            probs = F.softmax(sampling_logits / max(temperature, 1e-5), dim=-1)
             if generator is not None and device.type == "cpu":
                 next_tok = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
             else:
                 next_tok = torch.multinomial(probs, num_samples=1).squeeze(-1)
         else:
-            next_tok = next_logits.argmax(dim=-1)
+            next_tok = sampling_logits.argmax(dim=-1)
 
+        chosen_unmasked_lp = unmasked_log_probs.gather(-1, next_tok.unsqueeze(-1)).squeeze(-1).tolist()
         next_list = next_tok.tolist()
-        for i, tid in enumerate(next_list):
+        for i, (tid, lp_val) in enumerate(zip(next_list, chosen_unmasked_lp)):
             if finished[i]:
                 continue
             if tid in nl_set:
                 finished[i] = True
             else:
                 generated_tokens[i].append(int(tid))
+                sampled_lps[i].append(float(lp_val))
 
         cur_input = next_tok.unsqueeze(-1)
         cur_mask = torch.cat(
             [cur_mask, torch.ones((batch_size, 1), dtype=torch.long, device=device)], dim=-1
         )
-        next_pos = position_ids[:, -1:] + 1
-        position_ids = torch.cat([position_ids, next_pos], dim=-1)
+        position_ids = torch.cat([position_ids, position_ids[:, -1:] + 1], dim=-1)
 
     if was_training:
         lm.train()
 
-    results: List[Tuple[List[int], str]] = []
-    for tids in generated_tokens:
-        raw = tokenizer.decode(tids)
-        clean = " ".join(raw.replace("\n", " ").strip().split())
-        if not clean:
-            clean = "."
-            tids = tokenizer.encode(" .", add_special_tokens=False)
-        results.append((tids, clean))
+    results: List[GeneratedMessage] = []
+    for tids, lps in zip(generated_tokens, sampled_lps):
+        raw_txt = tokenizer.decode(tids)
+        clean_txt = " ".join(raw_txt.replace("\n", " ").strip().split())
+        reencoded = list(tokenizer.encode(raw_txt, add_special_tokens=False))
+        results.append(
+            GeneratedMessage(
+                sender=sender_role,
+                token_ids=tuple(tids),
+                raw_text=raw_txt,
+                clean_text=clean_txt,
+                reencode_matches=(reencoded == tids),
+                sampled_token_logprobs=tuple(lps),
+            )
+        )
     return results
 
 
@@ -319,7 +350,6 @@ def generate_scratchpad_batch(
                 finished[i] = True
                 continue
             generated[i].append(int(tid))
-            # Stop early if the model just completed `\nAnswer:`
             if len(generated[i]) >= 2 and "\nAnswer:" in tokenizer.decode(generated[i][-4:]):
                 finished[i] = True
 
@@ -345,20 +375,20 @@ def generate_scratchpad_batch(
 def predict_constrained_yes_no_batch(
     lm: PreTrainedModel,
     tokenizer: PreTrainedTokenizerBase,
-    answer_prompts: Sequence[str],
+    answer_prompts: Sequence[Union[str, Sequence[int]]],
     answer_ids: AnswerTokenIds,
     do_sample: bool = False,
     generator: Optional[torch.Generator] = None,
 ) -> Tuple[List[str], List[int]]:
-    """Evaluate constrained `{yes, no}` logits at the final token of each `Answer:` prompt.
-
-    Returns `(label_strings, binary_indices)` where index `0 -> "yes"` and `1 -> "no"`.
-    """
+    """Evaluate constrained `{yes, no}` logits at the final token of each `Answer:` prompt."""
     device = next(lm.parameters()).device
     was_training = lm.training
     lm.eval()
 
-    encoded = [tokenizer.encode(p, add_special_tokens=False) for p in answer_prompts]
+    encoded: List[List[int]] = [
+        list(tokenizer.encode(p, add_special_tokens=False)) if isinstance(p, str) else list(p)
+        for p in answer_prompts
+    ]
     batch_size = len(encoded)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else answer_ids.eos_id
     max_len = max(len(x) for x in encoded)
@@ -374,8 +404,8 @@ def predict_constrained_yes_no_batch(
     out = lm(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
     batch_idx = torch.arange(batch_size, device=device)
     pos_idx = torch.tensor(last_indices, dtype=torch.long, device=device)
-    final_logits = out.logits[batch_idx, pos_idx]  # [B, V]
-    pair_logits = final_logits[:, [answer_ids.yes_id, answer_ids.no_id]]  # [B, 2]
+    final_logits = out.logits[batch_idx, pos_idx]
+    pair_logits = final_logits[:, [answer_ids.yes_id, answer_ids.no_id]]
 
     if do_sample:
         probs = F.softmax(pair_logits, dim=-1)

@@ -1,8 +1,8 @@
-"""Unified prompt templates and action-token span masking for game and solo evaluation.
+"""Unified prompt templates, canonical message token splicing, and action-token span masking.
 
-The solo scratchpad and solo direct prompts intentionally reuse the exact game agent header
-(`Role: Agent A / Premises: / Question: / Notes: / Answer:`) so game-trained arms see a familiar
-layout during solo transfer testing.
+Key invariant (Step 4 scoring fix): every generated message keeps ONE canonical `token_ids` tuple
+that is spliced verbatim into all subsequent turn prompts, answer prompts, and policy-gradient
+scoring trajectories—preventing whitespace/cleaning re-tokenization drift between rollout and loss.
 """
 
 from __future__ import annotations
@@ -18,11 +18,26 @@ def role_label(role: Role) -> str:
     return f"Agent {role}"
 
 
-def sanitize_single_line_message(raw_text: str) -> str:
-    """Strip newlines and Collapse whitespace so each game message occupies one transcript line."""
-    first_line = raw_text.split("\n", 1)[0]
-    cleaned = " ".join(first_line.strip().split())
-    return cleaned if cleaned else "."
+@dataclass(frozen=True)
+class GeneratedMessage:
+    """Single canonical token-ID representation of one emitted game message."""
+
+    sender: Role
+    token_ids: Tuple[int, ...]
+    raw_text: str
+    clean_text: str
+    reencode_matches: bool
+    sampled_token_logprobs: Tuple[float, ...] = ()
+
+
+def assert_canonical_reencoding(tokenizer: object, msg: GeneratedMessage) -> None:
+    """Assert that re-encoding `msg.raw_text` reproduces `msg.token_ids` exactly."""
+    reencoded = tuple(tokenizer.encode(msg.raw_text, add_special_tokens=False))  # type: ignore[attr-defined]
+    if reencoded != msg.token_ids:
+        raise AssertionError(
+            f"Message token round-trip mismatch for {msg.raw_text!r}: "
+            f"sampled={msg.token_ids}, reencoded={reencoded}"
+        )
 
 
 def format_game_header(role: Role, premises_text: str, query_text: str) -> str:
@@ -40,7 +55,7 @@ def format_game_message_prompt(
     query_text: str,
     prior_messages: Sequence[Tuple[Role, str]],
 ) -> str:
-    """Prompt presented to `role` right before emitting its next message."""
+    """Human-readable prompt string right before `role` emits its next message."""
     lines = [format_game_header(role, premises_text, query_text), "Notes:"]
     for sender, msg in prior_messages:
         lines.append(f"{role_label(sender)}: {msg}")
@@ -54,7 +69,7 @@ def format_game_answer_prompt(
     query_text: str,
     messages: Sequence[Tuple[Role, str]],
 ) -> str:
-    """Prompt presented to `role` after all 4 messages, right before constrained ` yes`/` no`."""
+    """Human-readable prompt string right before constrained ` yes`/` no`."""
     lines = [format_game_header(role, premises_text, query_text), "Notes:"]
     for sender, msg in messages:
         lines.append(f"{role_label(sender)}: {msg}")
@@ -91,7 +106,6 @@ def format_solo_scratchpad_with_notes_for_answer(
     scratchpad_text: str,
 ) -> str:
     """Assemble the final `Answer:` prompt after up to 48 tokens of solo scratchpad generation."""
-    # Trim any premature `\nAnswer:` suffix if the model emitted it inside the scratchpad
     trimmed = scratchpad_text
     marker = "\nAnswer:"
     if marker in trimmed:
@@ -114,19 +128,63 @@ def format_solo_direct_prompt(all_premises_text: str, query_text: str) -> str:
     )
 
 
+def _encode_header_chunks(
+    tokenizer: object,
+    acting_role: Role,
+    premises_text: str,
+    query_text: str,
+) -> Tuple[List[int], List[int], List[int]]:
+    """Shared header tokenizer used identically by turn rollout prompts and trajectory scoring."""
+    encode = lambda s: list(tokenizer.encode(s, add_special_tokens=False))  # type: ignore[attr-defined]
+    p0 = encode(f"Role: {role_label(acting_role)}\nPremises:")
+    p_prem = encode(f" {premises_text}")
+    p_mid = encode(f"\nQuestion: {query_text}\nNotes:")
+    return p0, p_prem, p_mid
+
+
+def build_game_turn_prompt_ids(
+    tokenizer: object,
+    acting_role: Role,
+    premises_text: str,
+    query_text: str,
+    prior_messages: Sequence[GeneratedMessage],
+) -> List[int]:
+    """Build exact prompt token IDs for `acting_role`'s next message by splicing canonical IDs."""
+    encode = lambda s: list(tokenizer.encode(s, add_special_tokens=False))  # type: ignore[attr-defined]
+    p0, p_prem, p_mid = _encode_header_chunks(tokenizer, acting_role, premises_text, query_text)
+    ids: List[int] = p0 + p_prem + p_mid
+    for msg in prior_messages:
+        ids.extend(encode(f"\n{role_label(msg.sender)}:"))
+        ids.extend(msg.token_ids)
+    ids.extend(encode(f"\n{role_label(acting_role)}:"))
+    return ids
+
+
+def build_game_answer_prompt_ids(
+    tokenizer: object,
+    acting_role: Role,
+    premises_text: str,
+    query_text: str,
+    turn_messages: Sequence[GeneratedMessage],
+) -> List[int]:
+    """Build exact prompt token IDs ending at `\nAnswer:` by splicing canonical message IDs."""
+    encode = lambda s: list(tokenizer.encode(s, add_special_tokens=False))  # type: ignore[attr-defined]
+    p0, p_prem, p_mid = _encode_header_chunks(tokenizer, acting_role, premises_text, query_text)
+    ids: List[int] = p0 + p_prem + p_mid
+    for msg in turn_messages:
+        ids.extend(encode(f"\n{role_label(msg.sender)}:"))
+        ids.extend(msg.token_ids)
+    ids.extend(encode("\nAnswer:"))
+    return ids
+
+
 @dataclass(frozen=True)
 class TokenizedAgentTrajectory:
     """Token IDs and exact action masks for one acting agent's completed episode."""
 
     input_ids: List[int]
-    # True at index `t` iff `input_ids[t]` was an emitted message token by the acting agent
-    # (predicted by logits at position `t - 1`). Partner message tokens and headers are False.
     emitted_msg_token_mask: List[bool]
-    # True at index `t` iff `input_ids[t]` belongs to the acting agent's `Premises:` text
-    # (used for apples-to-apples frozen-model premise perplexity vs message perplexity).
     premise_token_mask: List[bool]
-    # Index in `logits` (i.e., `len(input_ids) - 1`, corresponding to final `Answer:`) that
-    # predicts the constrained answer token ` yes` or ` no`.
     answer_logit_index: int
 
 
@@ -135,55 +193,39 @@ def build_tokenized_agent_trajectory(
     acting_role: Role,
     premises_text: str,
     query_text: str,
-    turn_messages: Sequence[Tuple[Role, List[int], str]],
+    turn_messages: Sequence[GeneratedMessage],
 ) -> TokenizedAgentTrajectory:
-    """Construct exact token sequence and boolean action masks without BPE boundary drift.
-
-    `turn_messages` is a sequence of `(sender_role, exact_generated_token_ids, clean_text)` for the
-    4 turns. For turns where `sender_role == acting_role`, we splice the exact generated token IDs
-    so the policy log-probabilities match sampling token-for-token; for partner turns, we tokenize
-    the observed text string and mark all its tokens `emitted_msg_token_mask = False`.
-    """
+    """Construct exact token sequence and boolean action masks by splicing `msg.token_ids` for ALL turns."""
     encode = lambda s: list(tokenizer.encode(s, add_special_tokens=False))  # type: ignore[attr-defined]
-
-    prefix_role = f"Role: {role_label(acting_role)}\nPremises:"
-    prem_piece = f" {premises_text}"
-    mid_piece = f"\nQuestion: {query_text}\nNotes:"
+    p0, p_prem, p_mid = _encode_header_chunks(tokenizer, acting_role, premises_text, query_text)
 
     ids: List[int] = []
     msg_mask: List[bool] = []
     prem_mask: List[bool] = []
 
-    p0 = encode(prefix_role)
     ids.extend(p0)
     msg_mask.extend([False] * len(p0))
     prem_mask.extend([False] * len(p0))
 
-    p_prem = encode(prem_piece)
     ids.extend(p_prem)
     msg_mask.extend([False] * len(p_prem))
     prem_mask.extend([True] * len(p_prem))
 
-    p_mid = encode(mid_piece)
     ids.extend(p_mid)
     msg_mask.extend([False] * len(p_mid))
     prem_mask.extend([False] * len(p_mid))
 
-    for sender, gen_ids, msg_text in turn_messages:
-        tag_ids = encode(f"\n{role_label(sender)}:")
+    for msg in turn_messages:
+        tag_ids = encode(f"\n{role_label(msg.sender)}:")
         ids.extend(tag_ids)
         msg_mask.extend([False] * len(tag_ids))
         prem_mask.extend([False] * len(tag_ids))
 
-        if sender == acting_role and gen_ids:
-            ids.extend(gen_ids)
-            msg_mask.extend([True] * len(gen_ids))
-            prem_mask.extend([False] * len(gen_ids))
-        else:
-            obs_ids = encode(f" {msg_text}")
-            ids.extend(obs_ids)
-            msg_mask.extend([False] * len(obs_ids))
-            prem_mask.extend([False] * len(obs_ids))
+        tids = list(msg.token_ids)
+        is_own_action = msg.sender == acting_role
+        ids.extend(tids)
+        msg_mask.extend([is_own_action] * len(tids))
+        prem_mask.extend([False] * len(tids))
 
     ans_ids = encode("\nAnswer:")
     ids.extend(ans_ids)
