@@ -13,6 +13,25 @@ The result that matters is transfer. After training, the model is tested alone, 
 - **Deliverable:** an open-source repo with a one-command reproduction and a short technical note stating the result, positive or negative.
 - **Scope limit:** “inference” here means deductive inference over stated facts and rules. Pragmatic inference and textual entailment are separate studies.
 
+## Two-stream experimental program (pre-registered addendum, Dec 23, 2026)
+
+Our broader research goal is to train a language model **entirely from scratch** in [Selection Calculus (`sel`)](https://github.com/tjamescouch/sel) / [`sel2metal`](https://github.com/tjamescouch/sel2metal) ([`bigbabytalk`](https://github.com/tjamescouch/bigbabytalk)) and test whether cooperative communication induces deductive inference without third-party pretrained weights. Running the game exclusively on a custom from-scratch stack, however, confounds two distinct failure modes:
+
+1. **Mechanism hypothesis:** Given a ~100M-parameter model that indisputably already knows English, does a cooperative split-premise RL game (with KL anchoring) induce deductive inference that transfers to solo out-of-distribution evaluation?
+2. **From-scratch baseline & toolchain adequacy:** Does a from-scratch `bigbabytalk` checkpoint already possess enough baseline comprehension of conditional English (`"If someone is A and B, they are C."`, `"Is X Y?"`) and enough context length ($L \ge 384$, since combined solo premises $\ge 160$ tokens plus header, query, and 48-token scratchpad span ~240–320 tokens, exceeding Ladder A's fixed $L = 128$ `posenc`), without toolchain or pretraining confounds?
+
+To separate the scientific mechanism from our own toolchain while respecting wall-clock compute constraints, we pre-register **two sequential streams** sharing the exact same generator, solver, six-arm design, and locked evaluation sets (`data/eval/manifest.json`):
+
+| Stream | Base model & stack | Purpose | Status & gate |
+| :--- | :--- | :--- | :--- |
+| **Stream 1: Pretrained reference** *(this repo)* | `openai-community/gpt2` (124M, WebText pretrained) in standard PyTorch | Unconfounded test of the emergent-inference game mechanism on a standard community baseline | **Runs first** (Phases 2–4); published in full whether positive or null |
+| **Stream 2: From-scratch `sel`** | From-scratch `bigbabytalk` `r2_08` (`ALiBi + RMSNorm + SwiGLU`, $\ge 70\text{M}$ params, analytic ALiBi compiled at $L \ge 384$) via a one-page `.sel` objective on `sel2metal` | End-to-end test of emergent inference in a model trained 100% from scratch in Selection Calculus with zero external weights | **Gated on Stream 1** (see rule below) |
+
+### Pre-registered gating decision rule (Stream 1 $\rightarrow$ Stream 2)
+
+1. **If Stream 1 is null (or fails Gate 2):** If Stream 1 fails Phase 2 Gate 2 (`G-KL` fails to beat `N` in-game at depth 1) or fails any of the three locked Phase 4 success criteria on `gpt2` (124M), we publish the Stream 1 null result in `docs/RESULTS.md` and **do not execute Stream 2 RL**. A game dynamic that fails to produce transferable inference starting from mature WebText English will not be rescued by a weaker from-scratch English baseline, and stopping saves multi-day `sel2metal` RL compute.
+2. **If Stream 1 passes all three success criteria:** Stream 2 is unlocked. Before spending self-play RL compute on a from-scratch `bigbabytalk` `r2_08` checkpoint (multi-pass pretrained at $L \ge 384$), that checkpoint must first clear a **Step 0 language-format gate** mirroring Phase 2: supervised direct Arm `S` must reach $\ge 60\%$ accuracy on `in_distribution` (confirming the from-scratch weights and BPE vocabulary can parse the English premises and query layout). All six arms (`P`, `N`, `S`, `S-trace`, `G-KL`, `G-free`) then run in `.sel` (`MsgMask` carrying `BETA * kl_tok`, `AnsMask` carrying `BETA = 0`, and partner/prompt tokens masked to `0`) and are scored on the identical locked `data/eval/*.jsonl` sets.
+
 ## Game design
 
 The game is built so that deriving conclusions is the cheapest way to win. Each property below closes one shortcut.

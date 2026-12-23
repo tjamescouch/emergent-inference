@@ -19,6 +19,13 @@ This repository implements the pre-registered experimental protocol in [docs/PLA
   - Secondary: **Direct** (immediate constrained `yes`/`no`)
   - Evaluated across four locked sets: **In-distribution** (depths 1–3), **Deeper** (depths 4–5, never played), **Reworded** (new templates + disjoint vocabulary), and **External** (`ProofWriter` CWA positive Horn-clause slice).
 
+## Two-Stream Pre-Registration (Gated on Pretrained)
+
+To test the theory of emergent inference without allowing our custom from-scratch compiler/pretraining stack ([`sel`](https://github.com/tjamescouch/sel) / [`sel2metal`](https://github.com/tjamescouch/sel2metal) / [`bigbabytalk`](https://github.com/tjamescouch/bigbabytalk)) to confound the result—and to avoid multi-day from-scratch RL runs if the game mechanism itself yields a null result—the study is pre-registered in two sequential streams (see [docs/PLAN.md](docs/PLAN.md)):
+
+1. **Stream 1 — Pretrained PyTorch Reference (this repo, `openai-community/gpt2`, 124M):** Runs first across Phases 2–4 on the locked evaluation sets ([data/eval/manifest.json](data/eval/manifest.json)). Published in full in `docs/RESULTS.md` whether the outcome is **positive or null**.
+2. **Stream 2 — From-Scratch Selection Calculus (`sel` / `sel2metal` / `bigbabytalk` `r2_08` at $L \ge 384$, $\ge 70\text{M}$ weights):** Strictly **gated on Stream 1**. If Stream 1 fails Gate 2 or fails the locked Phase 4 success criteria, we publish the Stream 1 null result and halt before Stream 2 RL. Stream 2 proceeds only if Stream 1 passes all three pre-registered success criteria (and once the from-scratch `r2_08` checkpoint clears a Step 0 supervised `S >= 60%` format-comprehension check on `in_distribution`).
+
 ## Quickstart & One-Command Reproduction
 
 ```bash
