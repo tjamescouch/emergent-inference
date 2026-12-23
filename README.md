@@ -28,25 +28,65 @@ To test the theory of emergent inference without allowing our custom from-scratc
 
 ## Quickstart & One-Command Reproduction
 
+Both experimental streams share the same Generator v2, forward-chaining solver, shortcut battery, and locked evaluation sets (`data/eval/manifest.json`), and both are ready to run out of the box.
+
+### 0. Environment & CPU Verification (No GPU Required)
+
 ```bash
 # Optional: create isolated .venv with pinned dependencies
 make env
 
-# Verify environment & run tests (lightweight, CPU-only)
+# Verify Python packages + sel2metal binary, and run all 44 CPU tests (including 20k shortcut battery & 1e-11 sel2metal referee)
 make check-env
 make test
+```
 
-# Full end-to-end reproduction (once locked at Phase 3)
+### 1. Stream 1 — Python / PyTorch (`openai-community/gpt2`, 124M)
+
+```bash
+# Step A: Measure 100-step G-KL throughput & run depth-1 seed-0 budget pilot
+make throughput ARGS="--reward-mode split_ce_prob"
+make pilot ARGS="--reward-mode split_ce_prob --budgets 1200,12000,120000"
+
+# Step B: Run Phase 2 baselines (P, N, S on seed 0) + depth-1 KL sweep
+make phase2 ARGS="--reward-mode split_ce_prob --episodes 12000"
+
+# Step C: Commit pre-registration lock (configs/lock.json) with chosen KL & criteria
+PYTHONPATH=src python3 -m emergent_inference.cli lock \
+  --kl-coef 0.05 \
+  --episodes 12000 \
+  --reward-mode split_ce_prob \
+  --depths 1,2,3 \
+  --min-deeper-abs 0.6633
+
+# Step D: Full one-command reproduction (Phase 1 check + Phase 3 6-arm x 5-seed training + Phase 4 docs/RESULTS.md)
 make reproduce
+```
+
+*(Pass `--reward-mode shared_binary` instead of `split_ce_prob`, or `--depths 2,3`, depending on pre-lock sign-off.)*
+
+### 2. Stream 2 — Selection Calculus (`models/emergent_game.sel` via `sel2metal` / `bigbabytalk` `r2_08`)
+
+Stream 2 compiles the one-page Selection Calculus program [`models/emergent_game.sel`](models/emergent_game.sel) (`ALiBi + RMSNorm + SwiGLU`, analytic ALiBi at $L = 384$) directly to Apple Silicon Metal via `sel2metal`:
+
+```bash
+# Compile models/emergent_game.sel to standalone Apple Silicon .metal shader (f32 or df64)
+make sel-compile SEL_ARGS="--preset max_70m --precision f32"
+
+# Measure game-RL step throughput on Metal (or --backend cpu)
+make sel-throughput SEL_ARGS="--preset max_70m --backend metal-f32 --steps 20"
+
+# Full 6-arm Stream 2 reproduction (includes Step 0 S >= 60% gate; writes docs/RESULTS_SEL.md)
+make sel-reproduce SEL_ARGS="--ckpt /path/to/bigbabytalk/r2_08_best.npz --preset max_70m --backend metal-f32 --reward-mode split_ce_prob"
 ```
 
 ## Phase Status
 
-- [x] **Phase 0:** Repo skeleton, pinned environment, `make reproduce` entry point, [docs/RELATED.md](docs/RELATED.md), external benchmark & base model verification
-- [ ] **Phase 1:** Generator v2, forward-chaining solver, near-miss splitter, template parser, property tests, bag-of-words check, relational shortcut battery (`tests/test_shortcuts.py`), and regenerated v2 evaluation sets *(awaiting Gate 1 review)*
-- [ ] **Phase 2:** Baseline `P`, seed-0 `N` and `S`, depth-1 `G-KL` KL-coefficient sweep *(code & CPU rehearsal complete; awaiting Mac Studio MPS clearance to execute)*
-- [ ] **Phase 3:** Pre-registration lock commit + full 6-arm $\times$ 5-seed training (depths 1–3) *(runner & lock verification implemented and CPU-rehearsed)*
-- [ ] **Phase 4:** Full evaluation, drift & message-shuffle checks, [docs/RESULTS.md](docs/RESULTS.md) *(evaluator, drift plot, and report generator implemented and CPU-rehearsed)*
+- [x] **Phase 0:** Repo skeleton, pinned environment, `make reproduce` & `make sel-reproduce` entry points, [docs/RELATED.md](docs/RELATED.md), external benchmark & base model verification
+- [ ] **Phase 1:** Generator v2, forward-chaining solver, near-miss splitter, template parser, property tests, bag-of-words check, 20,000-problem relational shortcut battery (`tests/test_shortcuts.py`), and regenerated v2 evaluation sets *(all 44 tests passing; awaiting Gate 1 sign-off)*
+- [ ] **Phase 2:** Throughput benchmark, depth-1 budget pilot, baseline `P`, seed-0 `N` and `S`, depth-1 `G-KL` KL-coefficient sweep *(Stream 1 & Stream 2 CPU rehearsals passing; awaiting Mac Studio GPU/Metal clearance)*
+- [ ] **Phase 3:** Pre-registration lock commit + full 6-arm $\times$ 5-seed training *(runner & lock verification implemented and CPU-rehearsed for both streams)*
+- [ ] **Phase 4:** Full evaluation, lookback reference breakdown, drift & message-shuffle checks, [docs/RESULTS.md](docs/RESULTS.md) / `docs/RESULTS_SEL.md` *(implemented and CPU-rehearsed)*
 
 ## License & Third-Party Attributions
 
