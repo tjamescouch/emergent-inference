@@ -190,8 +190,13 @@ class BigBabyTalkKinderaEngine:
         self._lock = threading.Lock()
         self.pg = BigLilyPlayground(bundle_dir)
         self._override_npz = Path(override_npz).expanduser().resolve() if override_npz else None
+        self._override_mtime: float = 0.0
+        self._loaded_hub_round: int = 0
+        self._active_ckpt_path: Path | None = self._override_npz
         if self._override_npz and self._override_npz.is_file():
             self._load_override_npz_unlocked(self._override_npz)
+            self._override_mtime = self._override_npz.stat().st_mtime
+            self._maybe_hot_reload_hub_checkpoint_unlocked()
         self._nl = int(self.pg.spec.NL)
         self._w2_key = f"ffn{self._nl - 1}.W2"
         self._anchor_w2 = np.array(self.pg.params[self._w2_key], dtype=np.float32, copy=True)
@@ -294,8 +299,58 @@ class BigBabyTalkKinderaEngine:
             return self.pg.sam_params, s_L, "lily-23m"
         return self.pg.params, int(self.pg.spec.L), self._canonical_model_id_unlocked()
 
+    def _maybe_hot_reload_hub_checkpoint_unlocked(self) -> bool:
+        """Auto-detect and hot-reload newly completed DiLoCo `hub_checkpoint.npz` rounds (or updated `--npz`)."""
+        base = getattr(self, "_override_npz", None)
+        if not base:
+            return False
+
+        # 1. Check sibling DiLoCo training hubs (e.g. `diloco_b1_interleaved/hub/hub_checkpoint.npz`)
+        best_ckpt: Path | None = None
+        best_round = getattr(self, "_loaded_hub_round", 0)
+        parent_dir = base.parent
+        if parent_dir.is_dir():
+            for status_p in sorted(parent_dir.glob("diloco*/hub/hub_status.json")):
+                ckpt_p = status_p.parent / "hub_checkpoint.npz"
+                if not ckpt_p.is_file():
+                    continue
+                try:
+                    st_obj = json.loads(status_p.read_text(encoding="utf-8"))
+                    r_num = int(st_obj.get("round", 0))
+                    if r_num > best_round:
+                        best_round = r_num
+                        best_ckpt = ckpt_p
+                except Exception:
+                    continue
+
+        if best_ckpt is not None:
+            self._load_override_npz_unlocked(best_ckpt)
+            self._loaded_hub_round = best_round
+            self._active_ckpt_path = best_ckpt
+            self._override_mtime = best_ckpt.stat().st_mtime
+            return True
+
+        # 2. Also watch `--npz` file directly if overwritten on disk
+        active_p = getattr(self, "_active_ckpt_path", None) or base
+        if active_p.is_file():
+            cur_mt = active_p.stat().st_mtime
+            if cur_mt > getattr(self, "_override_mtime", 0.0) + 1e-3:
+                self._load_override_npz_unlocked(active_p)
+                self._override_mtime = cur_mt
+                return True
+        return False
+
     def _refresh_anchors_if_reloaded_unlocked(self) -> None:
         if getattr(self, "_override_npz", None):
+            if self._maybe_hot_reload_hub_checkpoint_unlocked():
+                self._nl = int(self.pg.spec.NL)
+                self._w2_key = f"ffn{self._nl - 1}.W2"
+                self._anchor_w2 = np.array(self.pg.params[self._w2_key], dtype=np.float32, copy=True)
+                self._anchor_wo = np.array(self.pg.params["out0.Wo"], dtype=np.float32, copy=True)
+                self._update_count = 0
+                self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
+                self._static_tensor_stats = {}
+                self._init_fixed_activation_buffers_unlocked()
             return
         prev_mtime = self.pg.mac_mtime
         self.pg.maybe_hot_reload(force=False)
@@ -896,6 +951,8 @@ class BigBabyTalkKinderaEngine:
                 "context_tokens": int(self.pg.spec.L),
                 "context_chars_approx": int(self.pg.spec.L * 4),
                 "layers": int(self.pg.spec.NL),
+                "checkpoint_path": str(getattr(self, "_active_ckpt_path", None) or self.pg.mac_npz),
+                "checkpoint_diloco_round": int(getattr(self, "_loaded_hub_round", 0)),
                 "mac_checkpoint_mtime": self.pg.mac_mtime,
             }
 
@@ -944,59 +1001,138 @@ class BigBabyTalkKinderaEngine:
             tok = self.pg.tokenizer
             ctx_ids = tok.encode(prompt_str)[-(L - cap_new - 2) :]
             prompt_tokens = len(ctx_ids)
+            tight_seq = min(L, max(64, prompt_tokens + cap_new + 4))
 
-            dec = BpeSelKVCacheDecoder(params, max_seq=L, dtype=np.float32)
-            logits = dec.prefill(ctx_ids)
-            seen: List[int] = list(ctx_ids)
-            gen_ids: List[int] = []
+            dec = BpeSelKVCacheDecoder(params, max_seq=tight_seq, dtype=np.float32)
+            prefill_logits = dec.prefill(ctx_ids)
+            prefill_pos = int(dec.pos)
             rng = np.random.default_rng()
-            pieces: List[str] = []
-            first_piece = True
 
-            for _ in range(cap_new):
-                if dec.pos >= L:
+            last_user_txt = ""
+            for m in reversed(messages):
+                if str(m.get("role", "")) == "user":
+                    last_user_txt = str(m.get("content", "") or "")
                     break
-                lg = np.asarray(logits, dtype=np.float64).copy()
-                if rep_penalty > 1.0:
-                    recent = seen[-64:]
-                    for tid in set(recent):
-                        cnt = min(6, recent.count(tid))
-                        pen = rep_penalty ** cnt
-                        lg[tid] = (lg[tid] / pen) if lg[tid] > 0 else (lg[tid] * pen)
-                if temperature <= 1e-4:
-                    nxt = int(np.argmax(lg))
-                else:
-                    scaled = (lg - np.max(lg)) / float(temperature)
-                    probs = np.exp(scaled)
-                    probs /= np.sum(probs)
-                    if 0.0 < top_p < 1.0:
-                        order = np.argsort(-probs)
-                        csum = np.cumsum(probs[order])
-                        cut = int(np.searchsorted(csum, top_p)) + 1
-                        mask = np.zeros_like(probs)
-                        mask[order[:cut]] = probs[order[:cut]]
-                        probs = mask / np.sum(mask)
-                    nxt = int(rng.choice(len(probs), p=probs))
-                seen.append(nxt)
-                gen_ids.append(nxt)
-                piece = tok.decode([nxt])
-                if first_piece:
-                    piece = piece.lstrip(" ")
-                    first_piece = False
-                if "\n" in piece or '"' in piece:
-                    cut_p = piece.split("\n", 1)[0].split('"', 1)[0]
-                    if cut_p.endswith(","):
-                        cut_p = cut_p[:-1] + "."
-                    if cut_p:
-                        pieces.append(cut_p)
-                    break
-                if piece:
-                    pieces.append(piece)
-                if dec.pos < L:
-                    logits = dec.step_token(nxt)
 
-            self._last_gen_ids = gen_ids
-            return canonical_model, prompt_tokens, pieces
+            em_mat = np.asarray(params.get("embed0.Em", next(iter(params.values()))), dtype=np.float32)
+            stop_words = {
+                "the", "and", "for", "you", "are", "with", "that", "this", "what", "who",
+                "how", "why", "can", "tell", "about", "your", "have", "from", "like", "just",
+            }
+            content_words = [
+                w for w in re.findall(r"[A-Za-z]{3,}", last_user_txt.lower()) if w not in stop_words
+            ]
+            q_vec: Optional[np.ndarray] = None
+            if content_words and em_mat.ndim == 2:
+                q_ids = tok.encode(" " + " ".join(content_words[:16]))
+                if q_ids:
+                    qv = em_mat[[tid % em_mat.shape[0] for tid in q_ids]].mean(axis=0)
+                    qn = float(np.linalg.norm(qv))
+                    if qn > 1e-8:
+                        q_vec = qv / qn
+
+            is_open_chat = (
+                temperature > 1e-4
+                and len(messages) >= 2
+                and not bool(re.search(r"\[(Offer|Door|Exhibit|Fact)", last_user_txt))
+            )
+            temps = (
+                [max(0.16, temperature * 0.65), float(temperature), min(0.56, temperature * 1.30)]
+                if is_open_chat
+                else [float(temperature)]
+            )
+            step_budget = min(cap_new, 42) if is_open_chat else cap_new
+
+            best_score = -1e9
+            best_pieces: List[str] = []
+            best_gen_ids: List[int] = []
+
+            for cand_temp in temps:
+                dec.pos = prefill_pos
+                logits = prefill_logits
+                seen: List[int] = list(ctx_ids)
+                gen_ids: List[int] = []
+                pieces: List[str] = []
+                first_piece = True
+                logprob_sum = 0.0
+                sent_endings = 0
+
+                for _ in range(step_budget):
+                    if dec.pos >= tight_seq:
+                        break
+                    lg = np.asarray(logits, dtype=np.float64).copy()
+                    if rep_penalty > 1.0:
+                        recent = seen[-64:]
+                        for tid in set(recent):
+                            cnt = min(6, recent.count(tid))
+                            pen = rep_penalty ** cnt
+                            lg[tid] = (lg[tid] / pen) if lg[tid] > 0 else (lg[tid] * pen)
+                    base_probs = np.exp(lg - np.max(lg))
+                    base_probs /= np.sum(base_probs)
+                    if cand_temp <= 1e-4:
+                        nxt = int(np.argmax(lg))
+                    else:
+                        scaled = (lg - np.max(lg)) / float(cand_temp)
+                        probs = np.exp(scaled)
+                        probs /= np.sum(probs)
+                        if 0.0 < top_p < 1.0:
+                            order = np.argsort(-probs)
+                            csum = np.cumsum(probs[order])
+                            cut = int(np.searchsorted(csum, top_p)) + 1
+                            mask = np.zeros_like(probs)
+                            mask[order[:cut]] = probs[order[:cut]]
+                            probs = mask / np.sum(mask)
+                        nxt = int(rng.choice(len(probs), p=probs))
+                    logprob_sum += float(np.log(max(1e-12, float(base_probs[nxt]))))
+                    seen.append(nxt)
+                    gen_ids.append(nxt)
+                    piece = tok.decode([nxt])
+                    if first_piece:
+                        piece = piece.lstrip(" ")
+                        first_piece = False
+                    if "\n" in piece or '"' in piece:
+                        cut_p = piece.split("\n", 1)[0].split('"', 1)[0]
+                        if cut_p.endswith(","):
+                            cut_p = cut_p[:-1] + "."
+                        if cut_p:
+                            pieces.append(cut_p)
+                        break
+                    if piece:
+                        pieces.append(piece)
+                        if any(ch in piece for ch in (".", "!", "?")):
+                            sent_endings += sum(piece.count(ch) for ch in (".", "!", "?"))
+                            if is_open_chat and sent_endings >= 2:
+                                break
+                    if dec.pos < tight_seq:
+                        logits = dec.step_token(nxt)
+
+                cand_txt = "".join(pieces).strip()
+                low_c = cand_txt.lower()
+                mean_lp = logprob_sum / float(max(1, len(gen_ids)))
+                sim_bonus = 0.0
+                if q_vec is not None and gen_ids and em_mat.ndim == 2:
+                    cv = em_mat[[tid % em_mat.shape[0] for tid in gen_ids]].mean(axis=0)
+                    cn = float(np.linalg.norm(cv))
+                    if cn > 1e-8:
+                        sim_bonus = 1.45 * float(np.dot(q_vec, cv / cn))
+                dyadic_bonus = 0.35 if re.search(r"\b(i|my|me|we|you|your)\b", low_c) else 0.0
+                storybook_pen = (
+                    2.6
+                    if re.search(
+                        r"\b(once upon a time|one day,|lily walked|lily went|lily saw|her mom|mom said|said lily)\b",
+                        low_c,
+                    )
+                    else 0.0
+                )
+                len_pen = 0.8 if len(cand_txt) < 6 else 0.0
+                score = mean_lp + sim_bonus + dyadic_bonus - storybook_pen - len_pen
+                if score > best_score or not best_pieces:
+                    best_score = score
+                    best_pieces = pieces
+                    best_gen_ids = gen_ids
+
+            self._last_gen_ids = best_gen_ids
+            return canonical_model, prompt_tokens, best_pieces
 
 
 def make_handler(engine: BigBabyTalkKinderaEngine):
