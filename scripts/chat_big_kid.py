@@ -88,6 +88,10 @@ from emergent_inference.courtroom_trial_game import (  # noqa: E402
     build_courtroom_trial_battery,
     generate_live_courtroom_debate_case,
 )
+from emergent_inference.corpus_reading_comp import (  # noqa: E402
+    READING_DEPTH_BANDS,
+    build_corpus_reading_comp_battery,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -349,6 +353,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /clue     Gamified 4-Rung Pocket Clue Hidden-Card & Public-Pass Deduction ('/clue', '/clue all')")
     print("  /stack    Gamified 4-Rung LIFO Mental Stack & Nested Subgoal Unwinding ('/stack', '/stack all')")
     print("  /trial    Gamified 4-Rung Courtroom Persuasion & Trial ('/trial', '/trial all', '/trial live' Prosecutor vs Counsel!)")
+    print("  /read     Full-Window (1,650-tok) Verbatim Held-Out Corpus Reading Comprehension ('/read', '/read all', '/read early|middle|late')")
     print("  /chess    Watch Animal 4 Whisper Chess (Brain whispers 3.0-bit clue < 5-bit move list -> Big-Lily Hand moves!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
@@ -765,6 +770,52 @@ def run_repl(pg: BigLilyPlayground) -> None:
                     f'    [Sound Legal Ruling]   "{pr_tr.gold_text}"\n'
                     f'    [Sophistry Trap]       "{pr_tr.sophistry_or_bias_trap}" -> '
                     f'{"WIN!" if picked_tr == pr_tr.gold_text else "MISS"}'
+                )
+            continue
+        if line.startswith("/read"):
+            parts_rd = line.split(maxsplit=1)
+            arg_rd = parts_rd[1].strip().lower() if len(parts_rd) == 2 else ""
+            win_rd = min(1650, max(384, pg.spec.L - 220))
+            rd_battery = build_corpus_reading_comp_battery(
+                pg.tokenizer.encode, pg.tokenizer.decode, window_tokens=win_rd
+            )
+            if arg_rd == "all":
+                print(
+                    f"  [Animal 20: Full-Window ({win_rd}-tok / ~6,500-char) Verbatim Held-Out Corpus Reading Comp | "
+                    f"{len(rd_battery)} Probes (25.0% floor)]"
+                )
+                by_rd: Dict[str, List[bool]] = {}
+                for pr_rd in rd_battery:
+                    picked_rd, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, pr_rd.prompt_text, pr_rd.choices, max_seq=pg.spec.L
+                    )
+                    by_rd.setdefault(pr_rd.depth_band, []).append(picked_rd == pr_rd.gold_text)
+                tot_rd = sum(sum(v) for v in by_rd.values())
+                for band_rd in READING_DEPTH_BANDS:
+                    vals_rd = by_rd.get(band_rd, [])
+                    print(
+                        f"    depth={band_rd:<12}: {sum(vals_rd)}/{len(vals_rd)} "
+                        f"({100.0 * sum(vals_rd) / max(1, len(vals_rd)):5.1f}%)"
+                    )
+                print(
+                    f"    OVERALL VERBATIM CORPUS READING COMP : {tot_rd}/{len(rd_battery)} "
+                    f"({100.0 * tot_rd / len(rd_battery):5.1f}% vs. 25.0% floor)"
+                )
+            else:
+                pool_rd = [p for p in rd_battery if arg_rd and arg_rd in p.depth_band] or list(rd_battery)
+                pr_rd = rng.choice(pool_rd)
+                picked_rd, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_rd.prompt_text, pr_rd.choices, max_seq=pg.spec.L
+                )
+                print(
+                    f"  [Animal 20: Verbatim Corpus Reading Comp | Source={pr_rd.corpus_source} | "
+                    f"Depth={pr_rd.depth_band} (~tok {pr_rd.approx_fact_token}/{pr_rd.passage_tokens}, {pr_rd.passage_chars:,} chars)]"
+                )
+                print(f"    [Question]          {pr_rd.question}")
+                print(f'    [{pg.persona_title()} answers] "{picked_rd}"')
+                print(
+                    f'    [Corpus Ground Truth] "{pr_rd.gold_text}" (same-window trap="{pr_rd.same_window_distractor_trap}") -> '
+                    f'{"WIN!" if picked_rd == pr_rd.gold_text else "MISS"}'
                 )
             continue
         if line == "/demo" and pg.sam_model is not None:
