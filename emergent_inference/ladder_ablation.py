@@ -30,7 +30,6 @@ from emergent_inference.menagerie import (
     gap_closed,
     wrap_split_logic_episode,
 )
-from emergent_inference.sel_ablation import build_named_sel_ablation
 from emergent_inference.sel_stream import (
     ByteBPETokenizer,
     R208KVCacheDecoder,
@@ -554,7 +553,12 @@ def train_stage3_speaker_rl(
     # When kl_coef <= 0 (Ablation A7 Anchor Off), rewrite the .sel AST directly via SelMutator
     # to excise `BETA * kl_tok(...)` from `fit` and `game_obj`!
     base_sel_name = "emergent_game_bpe.sel" if model.arch == "bpe_sel" else "emergent_game.sel"
-    a7_mutant = build_named_sel_ablation(base_sel_name, "A7_anchor_off") if kl_coef <= 0.0 else None
+    if kl_coef <= 0.0:
+        from emergent_inference.sel_ablation import build_named_sel_ablation
+
+        a7_mutant = build_named_sel_ablation(base_sel_name, "A7_anchor_off")
+    else:
+        a7_mutant = None
     runner = _make_runner(
         model,
         stage2_speaker_params,
