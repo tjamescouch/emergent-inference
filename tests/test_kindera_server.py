@@ -6,7 +6,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import threading
+from types import SimpleNamespace
+import numpy as np
+
 from kindera_server import (  # noqa: E402
+    BigBabyTalkKinderaEngine,
     format_kindera_messages_to_bpe_prompt,
     parse_inline_tool_calls,
 )
@@ -45,6 +50,69 @@ class TestKinderaServerFormatting(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["function"]["name"], "read_file")
         self.assertIn("src/tiny.sel", calls[0]["function"]["arguments"])
+
+    def test_mech_interp_matrices_and_online_reward_delta_w_updates(self) -> None:
+        rng = np.random.default_rng(42)
+        nl, dm, nh, dk, d_ff, vocab, seq_l = 2, 64, 4, 16, 128, 32, 64
+        params = {
+            "embed0.Em": rng.normal(0, 0.05, (vocab, dm)).astype(np.float32),
+            "posenc0.P": rng.normal(0, 0.02, (seq_l, dm)).astype(np.float32),
+            "out0.Wo": rng.normal(0, 0.05, (vocab, dm)).astype(np.float32),
+        }
+        for b in range(nl):
+            params[f"attn{b}.Wq"] = rng.normal(0, 0.05, (nh, dk, dm)).astype(np.float32)
+            params[f"attn{b}.Wk"] = rng.normal(0, 0.05, (nh, dk, dm)).astype(np.float32)
+            params[f"attn{b}.Wv"] = rng.normal(0, 0.05, (nh, dk, dm)).astype(np.float32)
+            params[f"attn{b}.Wo"] = rng.normal(0, 0.05, (nh, dm, dk)).astype(np.float32)
+            params[f"ffn{b}.W1"] = rng.normal(0, 0.05, (d_ff, dm)).astype(np.float32)
+            params[f"ffn{b}.b1"] = np.zeros((d_ff,), dtype=np.float32)
+            params[f"ffn{b}.W2"] = rng.normal(0, 0.05, (dm, d_ff)).astype(np.float32)
+            params[f"ffn{b}.b2"] = np.zeros((dm,), dtype=np.float32)
+
+        eng = BigBabyTalkKinderaEngine.__new__(BigBabyTalkKinderaEngine)
+        eng._lock = threading.Lock()
+        eng.pg = SimpleNamespace(
+            params=params,
+            sam_params=None,
+            spec=SimpleNamespace(NL=nl, L=seq_l),
+            mac_mtime=1.0,
+            maybe_hot_reload=lambda force=False: None,
+            active_param_count=lambda: sum(v.size for v in params.values()),
+            persona_title=lambda: "Tiny-Lily",
+            tokenizer=SimpleNamespace(
+                encode=lambda s: [ord(c) % vocab for c in (s or "a")][:16],
+                decode=lambda ids: "".join(chr(97 + (i % 26)) for i in ids),
+            ),
+        )
+        eng._nl = nl
+        eng._w2_key = f"ffn{nl - 1}.W2"
+        eng._anchor_w2 = params[eng._w2_key].copy()
+        eng._anchor_wo = params["out0.Wo"].copy()
+        eng._last_nf = None
+        eng._last_ffn_act = None
+        eng._last_gen_ids = []
+        eng._update_count = 0
+        eng._last_reward = 0.0
+        eng._last_action_text = "boot"
+        eng._last_step_dw = np.zeros((24, 32), dtype=np.float32)
+        eng._last_mech = {}
+        eng._capture_probe_unlocked('"Hello." said James.\n"')
+
+        snap0 = eng.get_mech_interp()
+        self.assertTrue(snap0["ok"])
+        self.assertEqual(len(snap0["activation_matrix"]), nl)
+        self.assertEqual(len(snap0["activation_matrix"][0]), 32)
+        self.assertEqual(len(snap0["attention_head_matrix"]), nl)
+        self.assertEqual(len(snap0["attention_head_matrix"][0]), nh)
+        self.assertEqual(snap0["delta_w_frobenius"], 0.0)
+
+        snap1 = eng.apply_reward_weight_update(reward=10.0, action_text="Fact 2", lr=5e-4)
+        self.assertEqual(snap1["update_count"], 1)
+        self.assertGreater(snap1["delta_w_frobenius"], 0.0)
+
+        snap_reset = eng.apply_reward_weight_update(reward=0.0, reset_weights=True)
+        self.assertEqual(snap_reset["update_count"], 0)
+        self.assertEqual(snap_reset["delta_w_frobenius"], 0.0)
 
 
 if __name__ == "__main__":
