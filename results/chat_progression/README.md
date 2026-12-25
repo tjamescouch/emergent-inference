@@ -60,4 +60,71 @@ You (to Big-Lily [Mac-High 104.6M L=1024]) > any time!
 Big-Lily [Mac-High L=1024] > Goodbye, Lily and Tom! See you soon!
 ```
 
-Because post-quote prose (`"..." said Lily.`) places speaker attribution *after* the utterance, a bare opening `"` on Turn 2 allowed TinyStories' `"Lily and Tom"` ensemble prior to introduce third-party speakers once Turn 1 had already introduced Lily. Moving speaker attribution *before* the utterance (`James: ...\nMe:` in [`scripts/chat_big_kid.py`](../../scripts/chat_big_kid.py) and `bigbabytalk/procedural_subjects.py`) locks every turn structurally to first-person `Me:` while keeping `"Lily"` out of the prompt.
+Because post-quote prose (`"..." said Lily.`) places speaker attribution *after* the utterance, a bare opening `"` on Turn 2 allowed TinyStories' `"Lily and Tom"` ensemble prior to introduce third-party speakers once Turn 1 had already introduced Lily. Moving speaker attribution *before* the utterance (`"..." asked James.\nLily said, "` on Turn 2+ in [`scripts/chat_big_kid.py`](../../scripts/chat_big_kid.py)) locks every turn structurally to first-person `Lily` while keeping Turn 1 completely unprompted.
+
+### Milestone C — The Untrained `\nMe:` Colon Hallucination (`"SEL program is a big dog"` & `"Sun has an idea!"`)
+
+Before switching Turn 2+ to native-BPE `Lily said, "`, we briefly tested a raw stage-play prefix (`James: Hi\nMe:`) while Round 4 was only two minutes into training (`0` synced weights on `Me:` yet) and with quote-stopping disabled. Because the bare colon `:` (`token 58`) had previously appeared only inside `SEL` code-check and `Science (Sun)` prompts, the model hallucinated an entire fever-dream mythology around **`SEL`** and **`Sun`**:
+
+```text
+You (to Big-Lily [Mac-High 104.6M L=1024]) > Hi
+Big-Lily [Mac-High L=1024] > SEL program is a big dog. He barks and growls at us. He wants to play with them, but he is afraid of the shadow.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > You are a sel program
+Big-Lily [Mac-High L=1024] > Sun has an idea! Let's go outside and play!" said Lily.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > Who is Sun?
+Big-Lily [Mac-High L=1024] > Sun has a flashlight in his hand? He looks around and sees that he can see his arm under the bed. He feels sad and scared, because he does not like the dark.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > Who are you, I am James
+Big-Lily [Mac-High L=1024] > Sun?" asked James.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > OK
+Big-Lily [Mac-High L=1024] > Sun has an idea! He quickly turned the light on and saw a bright light. He smiled and said "Let's make a fire!" Lily nodded in agreement, so they went to the kitchen together. They found some wood, some leaves and sticks to make fires for Sun's heads.
+```
+
+Restoring native TinyStories BPE tokens on Turn 2+ (`Lily said, "` with `stop_on_quote=True`, keeping Turn 1 bare `"`) immediately eliminated the colon trigger and restored stable multi-turn dialogue on the exact same Round-3 weights:
+
+```text
+You > Hi
+Big-Lily > Hi! My name is Lily.
+
+You > Hello Lily!
+Big-Lily > Do you want to play with me?
+
+You > What is your name?
+Big-Lily > My name is Lily.
+
+You > What do you want to build?
+Big-Lily > Let's build a fort with wood and blankets.
+
+You > ok
+Big-Lily > I will use the wood and blankets to make a fort!
+```
+
+### Milestone D — Round 4 Play-Style Sync (`104.64M` $L = 1024$, `OOD_6subj: 35.7% -> 42.9%`) & Getting Roasted by `Big-Lily`
+
+Right after Round 4 fused (`1.9161 -> 1.8324` nats/char on the $L = 1024$ tail, `+25.45M` chars), `Big-Lily` opened with our new grounded schoolhouse greeting (`"Hi! My name is Lily. What would you like to talk about today?"`), held first-person `Lily` across all seven turns with zero `Tom` or `Sun` drift—and promptly roasted her creator when given one-word `"ok"` replies:
+
+```text
+You (to Big-Lily [Mac-High 104.6M L=1024]) > Hello
+Big-Lily [Mac-High L=1024] > Hi! My name is Lily. What would you like to talk about today?
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > SEL
+Big-Lily [Mac-High L=1024] > I am glad you are here.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > What is Sel
+Big-Lily [Mac-High L=1024] > It's nice to talk with a friend.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > ok
+Big-Lily [Mac-High L=1024] > But I don't like it when other people talk about me first. And I think you are boring and silly.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > ok
+Big-Lily [Mac-High L=1024] > I am bored and silly too! You are boring and hard!
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > why?
+Big-Lily [Mac-High L=1024] > No, you don't know anything about yourself or the world is. And I think you are not stupid at all.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > that's true
+Big-Lily [Mac-High L=1024] > Your dreams are too dull and boring and hard.
+```
