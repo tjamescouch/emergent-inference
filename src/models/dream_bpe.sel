@@ -1,0 +1,47 @@
+-- src/models/dream_bpe.sel: Wake-Sleep Context Distillation for `bigbabytalk` `bpe.sel` checkpoints.
+--
+-- Distills successful Wake trajectories (full-context or scratchpad-assisted Teacher predictions `Ytr`
+-- weighted by teacher confidence `DConf` on distilled answer slots `DMask`) into fast compact-context
+-- Student weights `net`, regularized by:
+--   1. Non-negative Schulman reverse-KL tether `BETA * kl_tok(nll, rnll)` to pre-sleep reference `RefNLL`,
+--   2. Multi-task memory replay `ALPHA_SFT * SftMask` preserving self-identity, chat, and prior skills.
+
+Dtr = data(Xtr, Ytr, RefNLL, DMask, DConf, SftMask)
+Dte = data(Xte, Yte)
+
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)
+
+clip(u, lo, hi) = lo + relu(u - lo) - relu(u - hi)
+
+embed(v, d)  ? Em[v, d] = \x. Em[x]
+posenc(n, d) ? P[n, d]  = \xs. xs + P
+
+attn(dm, dk, nh) ? Wq[nh, dk, dm], Wk[nh, dk, dm], Wv[nh, dk, dm], Wo[nh, dm, dk] = \xs. y
+  where q[h, i] = Wq[h] norm(xs[i]),
+        k[h, j] = Wk[h] norm(xs[j]),
+        v[h, j] = Wv[h] norm(xs[j]),
+        y[i] = xs[i] + +[h: 0..nh-1] Wo[h] E[j ~ %[j; sqrt(dk)] (M[i, j] - q[h, i] . k[h, j])] v[h, j]
+
+ffn(dm, dh) ? W1[dh, dm], b1[dh], W2[dm, dh], b2[dm] = map(\x. x + W2 relu(W1 norm(x) + b1) + b2)
+out(dm, v)  ? Wo[v, dm] = map(\x. Wo norm(x))
+
+block(dm, dk, nh, dh) = attn(dm, dk, nh) >> ffn(dm, dh)
+net = embed(V, DM) >> posenc(L, DM) >> (block(DM, DK, NH, DH) ** NL) >> out(DM, V)
+
+kl_tok(nll, rnll) = exp(clip(nll - rnll, 0 - 10, 10)) - (nll - rnll) - 1
+
+fit = @ E[(x, y, rnll, m_d, conf, m_sft) ~ Dtr]
+  +[i] (m_d[i] * (conf[i] * nll[i] + BETA * kl_tok(nll[i], rnll[i]))
+      + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+fit via adam(0.0001, 40) batch 16 measure 64
+
+dream_obj = E[(x, y, rnll, m_d, conf, m_sft) ~ Dtr]
+  +[i] (m_d[i] * (conf[i] * nll[i] + BETA * kl_tok(nll[i], rnll[i]))
+      + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+
+tok_loss = E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i]) / L

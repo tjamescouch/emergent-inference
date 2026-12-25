@@ -4,7 +4,7 @@
 
 A reformulation of the whisper chess, "RISC for agents", hint ladder, and emergent-inference threads as one family of signalling games with a shared set of knockouts and readouts. This document extends [docs/PLAN.md](PLAN.md) while preserving Generator v2 and all locked evaluation set SHA-256 hashes in [data/eval/manifest.json](../data/eval/manifest.json).
 
-> **Empirical readout (2026-12-24):** See [**docs/PRELIMINARY_MENAGERIE.md**](PRELIMINARY_MENAGERIE.md), [**docs/RESULTS_MENAGERIE.md**](RESULTS_MENAGERIE.md), and [**docs/MENAGERIE_PUSH.md**](MENAGERIE_PUSH.md) for the narrative synthesis connecting progressive channel compression to order-unraveling and Theory of Mind, the pure-SEL Crawford & Sobel (1982) cheap-talk staircase ([`src/models/menagerie_cheap_talk.sel`](../src/models/menagerie_cheap_talk.sel)), `Animal 6` (*Honest Brain, Traitor Brain*) across unseen speaker names, multi-step protocol scaling on `Animal 2` (`2.9M -> 84.3M`), and the untruncated `Animal 1` diagnostic on Apple Silicon Metal.
+> **Empirical readout & living lab notebook (2026-12-24):** See [**docs/RUNNING_LOG.md**](RUNNING_LOG.md) for the chronological running research log across every experiment, alongside [**docs/PRELIMINARY_MENAGERIE.md**](PRELIMINARY_MENAGERIE.md), [**docs/RESULTS_MENAGERIE.md**](RESULTS_MENAGERIE.md), [**docs/MENAGERIE_PUSH.md**](MENAGERIE_PUSH.md), and [**docs/TWIN_KIDS.md**](TWIN_KIDS.md).
 
 ---
 

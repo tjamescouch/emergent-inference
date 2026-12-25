@@ -25,6 +25,8 @@ NamedSelAblation = Literal[
     "single_layer",
     "no_pos_bias",
     "cheap_talk_no_anchor",
+    "dream_anchor_off",
+    "dream_no_replay",
 ]
 
 EXTENDED_BYPASSABLE = BYPASSABLE | {"rms", "silu"}
@@ -138,6 +140,24 @@ def build_named_sel_ablation(
             and s.detail == "right"
             and s.text.startswith("drop term `TAU *")
         ]
+    elif ablation == "dream_anchor_off":
+        # Drop `BETA * kl_tok(nll[i], rnll[i])` in `dream_bpe.sel` (`fit` and `dream_obj`)
+        chosen = [
+            s
+            for s in mutator.sites
+            if s.kind == "drop_term"
+            and s.where in ("fit", "dream_obj")
+            and "drop term `BETA * kl_tok" in s.text
+        ]
+    elif ablation == "dream_no_replay":
+        # Drop `ALPHA_SFT * m_sft[i] * nll[i]` replay anchor in `dream_bpe.sel` (`fit` and `dream_obj`)
+        chosen = [
+            s
+            for s in mutator.sites
+            if s.kind == "drop_term"
+            and s.where in ("fit", "dream_obj")
+            and "drop term `ALPHA_SFT * m_sft" in s.text
+        ]
     else:
         raise ValueError(f"Unknown named SEL ablation: {ablation!r}")
 
@@ -160,6 +180,8 @@ def summarize_model_ablations(model_path: Path) -> Dict[str, object]:
         "single_layer",
         "no_pos_bias",
         "cheap_talk_no_anchor",
+        "dream_anchor_off",
+        "dream_no_replay",
     )
     for name in candidates:
         try:
