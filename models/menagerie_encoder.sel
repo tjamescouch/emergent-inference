@@ -1,0 +1,28 @@
+-- models/menagerie_encoder.sel: Optimal discrete-channel encoder & decoder in Selection Calculus.
+--
+-- Computes the discrete-channel payoff ceiling at codebook size `M_CODES` (capacity `log2(M_CODES)`
+-- bits) for asymmetric-information signalling games (Games 2 & 3 in `docs/MENAGERIE.md`):
+--   - `Agent0` (`encoder`) sees hidden state index `h` (`[1]` in `0..NH_STATES-1`) and emits a
+--     distribution over `M_CODES` channel symbols.
+--   - `Agent1` (`decoder`) sees message `m` and private listener observation index `o` (`[1]` in
+--     `0..NO_OBS-1`) and emits a distribution over `N_ACTS` actions.
+--   - `Rtr` (`[N_ACTS]`) is the exact programmatic solver payoff vector for `(h, o)`.
+
+Dtr = data(Htr, Otr, Rtr)
+
+enc(nh, mc)     ? E_log[nh, mc]     = \h. E_log[h[0]]
+dec(mc, no, na) ? D_log[mc, no, na] = \o. D_log[0..mc-1, o[0]]
+
+encoder = enc(NH_STATES, M_CODES)
+decoder = dec(M_CODES, NO_OBS, N_ACTS)
+
+trial_payoff(e_l, d_l, r) =
+  E[m ~ %[m; 1.0] (0 - e_l[m])]
+    (E[a ~ %[a; 1.0] (0 - d_l[m, a])] r[a])
+
+fit = @ E[(h, o, r) ~ Dtr]
+  (1.0 - trial_payoff(encoder(h), decoder(o), r))
+fit via adam(0.05, 400) batch 64 measure 256
+
+expected_payoff = E[(h, o, r) ~ Dtr]
+  trial_payoff(encoder(h), decoder(o), r)

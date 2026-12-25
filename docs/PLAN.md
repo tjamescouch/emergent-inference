@@ -12,6 +12,7 @@ The result that matters is transfer. After training, the model is tested alone, 
 
 - **Deliverable:** an open-source repo with a one-command reproduction and a short technical note stating the result, positive or negative.
 - **Scope limit:** “inference” here means deductive inference over stated facts and rules. Pragmatic inference and textual entailment are separate studies.
+- **Menagerie & Hint-Ladder Extension (Dec 24, 2026):** See [**docs/MENAGERIE.md**](MENAGERIE.md) for the multi-game signalling reformulation (Games 1–3, shared 32-word RISC pool, 5-level Hint Ladder, 3 Speaker Stages, `SEL` optimal-encoder ceilings, and Ablations `A1`–`A16` on from-scratch `bigbabytalk` `84M` `A2_80M_bpe` and `70M` `r2_08` Metal checkpoints), which extends this plan while keeping Generator v2 and all locked `data/eval/manifest.json` SHA-256 hashes intact.
 
 ## Two-stream experimental program (pre-registered addendum, Dec 23, 2026)
 

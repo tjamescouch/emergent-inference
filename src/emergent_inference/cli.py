@@ -258,6 +258,27 @@ def build_parser() -> argparse.ArgumentParser:
     psel_r.add_argument("--depths", default="1,2,3")
     psel_r.add_argument("--skip-step0-gate", action="store_true")
 
+    pmen = sub.add_parser(
+        "menagerie",
+        help="Execute docs/MENAGERIE.md signalling games & ablations (Games 1-3, Hint Ladder, RISC A1-A16).",
+    )
+    pmen.add_argument(
+        "--ckpts",
+        required=True,
+        help="Comma-separated bigbabytalk checkpoint dirs or .npz files (e.g. A2_80M_bpe,chat_r2_08_simplewiki_max).",
+    )
+    pmen.add_argument("--backend", choices=("cpu", "metal-f32", "metal-df64", "auto"), default="metal-f32")
+    pmen.add_argument("--step1-episodes", type=int, default=200)
+    pmen.add_argument("--game1-episodes", type=int, default=320)
+    pmen.add_argument("--eval-limit", type=int, default=150)
+    pmen.add_argument("--batch-size", type=int, default=16)
+    pmen.add_argument("--bpe-context-l", type=int, default=256)
+    pmen.add_argument("--r2-context-l", type=int, default=384)
+    pmen.add_argument("--skip-step1", action="store_true")
+    pmen.add_argument("--skip-game1", action="store_true")
+    pmen.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "menagerie"))
+    pmen.add_argument("--results-md", default=str(REPO_ROOT / "docs" / "RESULTS_MENAGERIE.md"))
+
     return parser
 
 
@@ -313,6 +334,74 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res.get("step0_passed", False) else 1
+
+    if args.command == "menagerie":
+        from emergent_inference.ladder_ablation import (
+            run_game1_ladder_ablations,
+            write_menagerie_results_markdown,
+        )
+        from emergent_inference.menagerie import (
+            load_bigbabytalk_model,
+            run_step1_prompted_games_ablation,
+        )
+
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_paths = [Path(p.strip()).expanduser() for p in args.ckpts.split(",") if p.strip()]
+
+        # For Step 1 (Games 2 & 3, <= 95 tokens), load bpe.sel at native L=128 (zero posenc change!)
+        step1_models = []
+        game1_models = []
+        for cp in ckpt_paths:
+            m_probe = load_bigbabytalk_model(cp)
+            if m_probe.arch == "bpe_sel":
+                step1_models.append(load_bigbabytalk_model(cp, context_l=128))
+                game1_models.append(load_bigbabytalk_model(cp, context_l=args.bpe_context_l))
+            else:
+                step1_models.append(load_bigbabytalk_model(cp, context_l=192))
+                game1_models.append(load_bigbabytalk_model(cp, context_l=args.r2_context_l))
+
+        step1_json_path = out_dir / "step1_games2_3.json"
+        if not args.skip_step1:
+            step1_rep = run_step1_prompted_games_ablation(
+                step1_models,
+                num_episodes=args.step1_episodes,
+            )
+            step1_json_path.write_text(json.dumps(step1_rep, indent=2, sort_keys=True), encoding="utf-8")
+        elif step1_json_path.is_file():
+            step1_rep = json.loads(step1_json_path.read_text(encoding="utf-8"))
+        else:
+            step1_rep = {"games": {}}
+
+        # Collect union of words with positive uplift in Games 2 & 3 for A16 cross-game transfer
+        risc_union: list[str] = []
+        for gdata in step1_rep.get("games", {}).values():
+            for mr in gdata.get("models", {}).values():
+                for w, up in mr.get("A5_per_word_uplift", {}).items():
+                    if up >= 0.005 and w not in risc_union:
+                        risc_union.append(w)
+
+        game1_json_path = out_dir / "game1_ladder_ablations.json"
+        if not args.skip_game1:
+            game1_rep = run_game1_ladder_ablations(
+                repo_root=REPO_ROOT,
+                models=game1_models,
+                episodes=args.game1_episodes,
+                batch_size=args.batch_size,
+                backend=args.backend,
+                eval_limit=args.eval_limit if args.eval_limit > 0 else None,
+                cross_game_risc_vocab=risc_union if risc_union else None,
+            )
+            game1_json_path.write_text(json.dumps(game1_rep, indent=2, sort_keys=True), encoding="utf-8")
+        elif game1_json_path.is_file():
+            game1_rep = json.loads(game1_json_path.read_text(encoding="utf-8"))
+        else:
+            game1_rep = {"models": {}}
+
+        if step1_rep.get("games") and game1_rep.get("models"):
+            write_menagerie_results_markdown(Path(args.results_md), step1_rep, game1_rep)
+            print(f"[menagerie] Wrote summary report to {args.results_md}", flush=True)
+        return 0
 
     from emergent_inference.evaluation import write_phase3_lock
     from emergent_inference.phases import (

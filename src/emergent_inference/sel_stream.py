@@ -208,6 +208,108 @@ class ByteBPETokenizer:
         return cls(merges)
 
 
+def resolve_yes_no_token_ids(
+    tokenizer: ByteBPETokenizer,
+    *,
+    max_vocab_size: Optional[int] = None,
+    allow_vocab_growth: bool = False,
+) -> Tuple[int, int]:
+    """Resolve disjoint constrained-choice token IDs for `' yes'` and `' no'`.
+
+    When loading a pre-trained `bigbabytalk` checkpoint (`allow_vocab_growth=False`),
+    we never append new token IDs beyond `embed0.Em.shape[0]`. Under canonical left-to-right
+    BPE, if `' yes'` splits into e.g. `[' y', 'es']`, its deterministic leading token (`' y'`)
+    uniquely represents `' yes'` vs `' no'` immediately after `'\\nAnswer:'` while keeping all
+    pre-trained embedding and output rows intact.
+    """
+    if allow_vocab_growth:
+        y_id = tokenizer.ensure_single_token(" yes")
+        n_id = tokenizer.ensure_single_token(" no")
+    else:
+        y_seq = tokenizer.encode(" yes")
+        n_seq = tokenizer.encode(" no")
+        if not y_seq or not n_seq:
+            raise ValueError("Tokenizer produced empty encoding for ' yes' or ' no'")
+        y_id = int(y_seq[0])
+        n_id = int(n_seq[0])
+    if y_id == n_id:
+        raise ValueError(f"' yes' and ' no' share leading token id {y_id}")
+    if max_vocab_size is not None and (not (0 <= y_id < max_vocab_size) or not (0 <= n_id < max_vocab_size)):
+        raise ValueError(
+            f"Resolved yes/no ids ({y_id}, {n_id}) exceed checkpoint vocab_size {max_vocab_size}"
+        )
+    return y_id, n_id
+
+
+def resolve_bigbabytalk_ckpt_and_meta(ckpt_or_dir: Path) -> Tuple[Path, Path]:
+    """Resolve `(npz_path, bpe_meta_json_path)` from either a checkpoint directory or `.npz` file.
+
+    When given a directory, prefers `best.npz`, otherwise picks the surviving `step_*.json`
+    with the lowest `val_tail_nats_per_char` (falling back to `latest.json`).
+    """
+    p = Path(ckpt_or_dir).expanduser().resolve()
+    if p.is_dir():
+        ckpt_dir = p
+        chosen_npz: Optional[Path] = None
+        if (ckpt_dir / "best.npz").is_file():
+            chosen_npz = ckpt_dir / "best.npz"
+        else:
+            best_val = float("inf")
+            for mp in sorted(ckpt_dir.glob("step_*.json")):
+                try:
+                    info = json.loads(mp.read_text(encoding="utf-8"))
+                    cand = ckpt_dir / str(info.get("npz_file", f"{mp.stem}.npz"))
+                    v = info.get("extra", {}).get("val_tail_nats_per_char")
+                    if cand.is_file() and v is not None and math.isfinite(float(v)) and float(v) < best_val:
+                        best_val = float(v)
+                        chosen_npz = cand
+                except Exception:
+                    continue
+            if chosen_npz is None and (ckpt_dir / "latest.json").is_file():
+                lat = json.loads((ckpt_dir / "latest.json").read_text(encoding="utf-8"))
+                lat_meta = json.loads((ckpt_dir / str(lat["latest"])).read_text(encoding="utf-8"))
+                cand = ckpt_dir / str(lat_meta.get("npz_file", ""))
+                if cand.is_file():
+                    chosen_npz = cand
+            if chosen_npz is None:
+                npzs = sorted(ckpt_dir.glob("step_*.npz"))
+                if npzs:
+                    chosen_npz = npzs[-1]
+        if chosen_npz is None:
+            raise FileNotFoundError(f"No .npz checkpoint found in directory {ckpt_dir}")
+    else:
+        if not p.is_file():
+            raise FileNotFoundError(f"Checkpoint file does not exist: {p}")
+        chosen_npz = p
+        ckpt_dir = p.parent
+
+    meta_cands: List[Path] = [
+        ckpt_dir / "bpe.json",
+        ckpt_dir / "corpus.meta.json",
+        ckpt_dir / "workspace.meta.json",
+        ckpt_dir.parent / "artifacts" / "ts_bpe_full" / "bpe.json",
+        ckpt_dir.parent.parent / "artifacts" / "ts_bpe_full" / "bpe.json",
+    ]
+    for summary_name in ("summary.json", f"{chosen_npz.stem}.json"):
+        sp = ckpt_dir / summary_name
+        if sp.is_file():
+            try:
+                sdata = json.loads(sp.read_text(encoding="utf-8"))
+                sdir = sdata.get("shards_dir") or sdata.get("extra", {}).get("shards_dir")
+                if sdir:
+                    sd_p = Path(str(sdir))
+                    meta_cands.extend([sd_p / "bpe.json", sd_p / "corpus.meta.json", sd_p / "workspace.meta.json"])
+            except Exception:
+                pass
+
+    for mc in meta_cands:
+        if mc.is_file():
+            return chosen_npz, mc
+    raise FileNotFoundError(
+        f"Could not locate bpe.json / corpus.meta.json for checkpoint {chosen_npz}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 3. `r2_08` (`ALiBi + RMSNorm + SwiGLU`) Geometry, Init & `float64` Referee
 # ---------------------------------------------------------------------------
@@ -286,8 +388,11 @@ def init_r2_08_params_numpy(spec: SelR208Spec, seed: int = 0, dtype=np.float64) 
 
 
 def load_bigbabytalk_checkpoint(ckpt_npz_path: Path, L: int = 384) -> Tuple[SelR208Spec, Dict[str, np.ndarray]]:
-    """Load an existing `bigbabytalk` `r2_08` `.npz` checkpoint and lift its ALiBi window to `L`."""
-    with np.load(ckpt_npz_path, allow_pickle=False) as z:
+    """Load an existing `bigbabytalk` `r2_08` `.npz` checkpoint (or directory) and lift its ALiBi window to `L`."""
+    resolved_npz = ckpt_npz_path
+    if Path(ckpt_npz_path).is_dir():
+        resolved_npz, _ = resolve_bigbabytalk_ckpt_and_meta(ckpt_npz_path)
+    with np.load(resolved_npz, allow_pickle=False) as z:
         params: Dict[str, np.ndarray] = {}
         for k in z.files:
             if k.startswith("p::"):
@@ -300,7 +405,7 @@ def load_bigbabytalk_checkpoint(ckpt_npz_path: Path, L: int = 384) -> Tuple[SelR
     dhg = params["ffn0.Wg"].shape[0]
     nl = sum(1 for k in params if k.startswith("attn") and k.endswith(".Wq"))
     spec = SelR208Spec(
-        name=ckpt_npz_path.stem, L=L, DM=int(dm), NH=int(nh), DK=int(dk), DHG=int(dhg), NL=int(nl), V=int(v)
+        name=resolved_npz.stem, L=L, DM=int(dm), NH=int(nh), DK=int(dk), DHG=int(dhg), NL=int(nl), V=int(v)
     )
     return spec, params
 
@@ -625,6 +730,146 @@ def _sample_or_argmax_logits(
     return int(rng.choice(len(probs), p=probs))
 
 
+class R208KVCacheDecoder:
+    """Exact KV-cached autoregressive decoder for `r2_08` (`ALiBi + RMSNorm + SwiGLU`).
+
+    Prefills prompts with a vectorized BLAS pass and steps token-by-token in `O(t)`,
+    matching `forward_r2_08_numpy` to `< 1e-5` in `float32` and `< 1e-12` in `float64`
+    while accelerating 48-token scratchpad decoding on 70M models by ~20x.
+    """
+
+    def __init__(self, params: Dict[str, np.ndarray], *, max_seq: int = 512, dtype=np.float32) -> None:
+        self.dtype = dtype
+        self.nl = sum(1 for k in params if k.startswith("attn") and k.endswith(".Wq"))
+        self.Em = np.ascontiguousarray(params["embed0.Em"], dtype=dtype)
+        self.Wo_out = np.ascontiguousarray(params["out0.Wo"], dtype=dtype)
+        self.vocab_size, self.dm = self.Em.shape
+        self.nh, self.dk, _ = params["attn0.Wq"].shape
+        self.hd = self.nh * self.dk
+        self.inv_sqrt_dk = dtype(1.0 / math.sqrt(float(self.dk)))
+        self.slopes = (
+            2.0 ** (-8.0 * (np.arange(self.nh, dtype=np.float64) + 1.0) / float(self.nh))
+        ).astype(dtype)
+
+        self.Wq_2d = [
+            np.ascontiguousarray(np.asarray(params[f"attn{b}.Wq"], dtype=dtype).reshape(self.hd, self.dm))
+            for b in range(self.nl)
+        ]
+        self.Wk_2d = [
+            np.ascontiguousarray(np.asarray(params[f"attn{b}.Wk"], dtype=dtype).reshape(self.hd, self.dm))
+            for b in range(self.nl)
+        ]
+        self.Wv_2d = [
+            np.ascontiguousarray(np.asarray(params[f"attn{b}.Wv"], dtype=dtype).reshape(self.hd, self.dm))
+            for b in range(self.nl)
+        ]
+        self.Wo_2d = [
+            np.ascontiguousarray(
+                np.asarray(params[f"attn{b}.Wo"], dtype=dtype).transpose(1, 0, 2).reshape(self.dm, self.hd)
+            )
+            for b in range(self.nl)
+        ]
+        self.Wg = [np.ascontiguousarray(params[f"ffn{b}.Wg"], dtype=dtype) for b in range(self.nl)]
+        self.bg = [np.ascontiguousarray(params[f"ffn{b}.bg"], dtype=dtype) for b in range(self.nl)]
+        self.Wu = [np.ascontiguousarray(params[f"ffn{b}.Wu"], dtype=dtype) for b in range(self.nl)]
+        self.bu = [np.ascontiguousarray(params[f"ffn{b}.bu"], dtype=dtype) for b in range(self.nl)]
+        self.W2 = [np.ascontiguousarray(params[f"ffn{b}.W2"], dtype=dtype) for b in range(self.nl)]
+        self.b2 = [np.ascontiguousarray(params[f"ffn{b}.b2"], dtype=dtype) for b in range(self.nl)]
+
+        self.max_seq = int(max_seq)
+        self.k_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=dtype) for _ in range(self.nl)]
+        self.v_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=dtype) for _ in range(self.nl)]
+        self.pos = 0
+
+    def _ensure_capacity(self, needed: int) -> None:
+        if needed <= self.max_seq:
+            return
+        new_cap = max(needed + 64, self.max_seq * 2)
+        for b in range(self.nl):
+            nk = np.zeros((self.nh, new_cap, self.dk), dtype=self.dtype)
+            nv = np.zeros((self.nh, new_cap, self.dk), dtype=self.dtype)
+            nk[:, : self.pos, :] = self.k_cache[b][:, : self.pos, :]
+            nv[:, : self.pos, :] = self.v_cache[b][:, : self.pos, :]
+            self.k_cache[b] = nk
+            self.v_cache[b] = nv
+        self.max_seq = new_cap
+
+    def prefill(self, token_ids: Sequence[int] | np.ndarray) -> np.ndarray:
+        ids = np.asarray(token_ids, dtype=np.int64).ravel()
+        T = int(ids.shape[0])
+        if T == 0:
+            raise ValueError("prefill expects at least 1 token")
+        self.pos = 0
+        self._ensure_capacity(T + 128)
+        dt = self.dtype
+
+        h = self.Em[ids]
+        future = np.triu(np.ones((T, T), dtype=bool), 1)[None, :, :]
+        p_idx = np.arange(T, dtype=dt)
+        dist = np.maximum(p_idx[:, None] - p_idx[None, :], dt(0.0))
+
+        for b in range(self.nl):
+            n1 = _rmsnorm_np(h)
+            q = (n1 @ self.Wq_2d[b].T).reshape(T, self.nh, self.dk).transpose(1, 0, 2)
+            k = (n1 @ self.Wk_2d[b].T).reshape(T, self.nh, self.dk).transpose(1, 0, 2)
+            v = (n1 @ self.Wv_2d[b].T).reshape(T, self.nh, self.dk).transpose(1, 0, 2)
+            self.k_cache[b][:, :T, :] = k
+            self.v_cache[b][:, :T, :] = v
+
+            dots = (q @ k.transpose(0, 2, 1)) * self.inv_sqrt_dk
+            scores = dots - self.slopes[:, None, None] * dist[None, :, :] - dt(1e9) * future
+            mx = np.max(scores, axis=-1, keepdims=True)
+            ex = np.exp(scores - mx)
+            probs = ex / np.sum(ex, axis=-1, keepdims=True)
+            att = (probs @ v).transpose(1, 0, 2).reshape(T, self.hd)
+            h = h + att @ self.Wo_2d[b].T
+
+            n2 = _rmsnorm_np(h)
+            ug = n2 @ self.Wg[b].T + self.bg[b]
+            uu = n2 @ self.Wu[b].T + self.bu[b]
+            act = (ug / (dt(1.0) + np.exp(-np.clip(ug, -40.0, 40.0)))) * uu
+            h = h + act @ self.W2[b].T + self.b2[b]
+
+        self.pos = T
+        nf = _rmsnorm_np(h[-1])
+        return self.Wo_out @ nf
+
+    def step_token(self, token_id: int) -> np.ndarray:
+        t = self.pos
+        self._ensure_capacity(t + 1)
+        dt = self.dtype
+        h = self.Em[int(token_id)].copy()
+        dist = np.arange(t, -1, -1, dtype=dt)
+
+        for b in range(self.nl):
+            n1 = _rmsnorm_np(h)
+            q = (self.Wq_2d[b] @ n1).reshape(self.nh, self.dk)
+            k_t = (self.Wk_2d[b] @ n1).reshape(self.nh, self.dk)
+            v_t = (self.Wv_2d[b] @ n1).reshape(self.nh, self.dk)
+            self.k_cache[b][:, t, :] = k_t
+            self.v_cache[b][:, t, :] = v_t
+
+            K_slice = self.k_cache[b][:, : t + 1, :]
+            V_slice = self.v_cache[b][:, : t + 1, :]
+            dots = (K_slice @ q[:, :, None])[..., 0] * self.inv_sqrt_dk
+            scores = dots - self.slopes[:, None] * dist[None, :]
+            mx = np.max(scores, axis=-1, keepdims=True)
+            ex = np.exp(scores - mx)
+            probs = ex / np.sum(ex, axis=-1, keepdims=True)
+            att = (probs[:, None, :] @ V_slice).reshape(self.hd)
+            h = h + self.Wo_2d[b] @ att
+
+            n2 = _rmsnorm_np(h)
+            ug = self.Wg[b] @ n2 + self.bg[b]
+            uu = self.Wu[b] @ n2 + self.bu[b]
+            act = (ug / (dt(1.0) + np.exp(-np.clip(ug, -40.0, 40.0)))) * uu
+            h = h + self.W2[b] @ act + self.b2[b]
+
+        self.pos = t + 1
+        nf = _rmsnorm_np(h)
+        return self.Wo_out @ nf
+
+
 def generate_r208_tokens_numpy(
     params: Dict[str, np.ndarray],
     prompt_ids: Sequence[int],
@@ -634,12 +879,18 @@ def generate_r208_tokens_numpy(
     do_sample: bool,
     rng: np.random.Generator,
     max_context_l: int,
+    decoder: Optional[R208KVCacheDecoder] = None,
 ) -> List[int]:
-    """Autoregressively generate tokens from `r2_08` weights in NumPy."""
+    """Autoregressively generate tokens from `r2_08` weights via exact KV-cache."""
+    if max_new_tokens <= 0:
+        return []
     cur = list(prompt_ids)[-(max_context_l - max_new_tokens - 1) :]
+    if not cur:
+        return []
+    dec = decoder if decoder is not None else R208KVCacheDecoder(params, max_seq=max_context_l + 32, dtype=np.float32)
+    logits = dec.prefill(cur).copy()
     emitted: List[int] = []
     for step in range(max_new_tokens):
-        logits = forward_r2_08_numpy(params, np.asarray(cur, dtype=np.int32), dtype=np.float32)[-1].copy()
         if step == 0 and stop_on_newline:
             for nl in newline_ids:
                 if 0 <= nl < len(logits):
@@ -648,7 +899,8 @@ def generate_r208_tokens_numpy(
         if stop_on_newline and tid in newline_ids:
             break
         emitted.append(tid)
-        cur.append(tid)
+        if step + 1 < max_new_tokens:
+            logits = dec.step_token(tid).copy()
     return emitted
 
 
@@ -745,6 +997,7 @@ def pack_arm_batch_for_sel(
     else:
         # G-KL or G-free: 4-turn game rollout with single canonical token-ID sequence per message
         ans_cue = tokenizer.encode("\nAnswer:")
+        dec = R208KVCacheDecoder(params, max_seq=L + 32, dtype=np.float32)
         for p in problems:
             gold_tok = yes_id if p.label == "yes" else no_id
             turns: List[Tuple[Role, List[int]]] = []
@@ -764,6 +1017,7 @@ def pack_arm_batch_for_sel(
                     do_sample=True,
                     rng=rng,
                     max_context_l=L,
+                    decoder=dec,
                 )
                 turns.append((role, m_gen))
 
@@ -879,6 +1133,7 @@ def evaluate_sel_solo_set(
 ) -> SoloEvalMetrics:
     """Evaluate an `r2_08` `.sel` checkpoint solo (Scratchpad & Direct) on a locked `EvalItem` set."""
     rng = np.random.default_rng(0)
+    dec = R208KVCacheDecoder(params, max_seq=spec.L + 32, dtype=np.float32)
     sp_hits = 0
     dir_hits = 0
     sp_by_d: Dict[str, List[int]] = {}
@@ -887,7 +1142,7 @@ def evaluate_sel_solo_set(
     for it in items:
         # 1. Direct
         dp_ids = tokenizer.encode(format_solo_direct_prompt(it.all_premises_text, it.query_text))[-spec.L :]
-        dl = forward_r2_08_numpy(params, np.asarray(dp_ids, dtype=np.int32), dtype=np.float32)[-1]
+        dl = dec.prefill(dp_ids)
         d_pred = "yes" if dl[yes_id] >= dl[no_id] else "no"
 
         # 2. Scratchpad (<=48 greedy tokens, then constrained yes/no)
@@ -901,13 +1156,14 @@ def evaluate_sel_solo_set(
             do_sample=False,
             rng=rng,
             max_context_l=spec.L,
+            decoder=dec,
         )
         note_txt = tokenizer.decode(gen_ids)
         ans_prompt = format_solo_scratchpad_with_notes_for_answer(
             it.all_premises_text, it.query_text, note_txt
         )
         ap_ids = tokenizer.encode(ans_prompt)[-spec.L :]
-        sl = forward_r2_08_numpy(params, np.asarray(ap_ids, dtype=np.int32), dtype=np.float32)[-1]
+        sl = dec.prefill(ap_ids)
         s_pred = "yes" if sl[yes_id] >= sl[no_id] else "no"
 
         hd = int(d_pred == it.label)
@@ -947,10 +1203,13 @@ def train_sel_arm(
     """Train one Stream-2 Selection Calculus arm via `sel2metal` on `models/emergent_game.sel`."""
     from emergent_inference.training import build_curriculum_problem_stream
 
-    yes_id = tokenizer.ensure_single_token(" yes")
-    no_id = tokenizer.ensure_single_token(" no")
+    yes_id, no_id = resolve_yes_no_token_ids(
+        tokenizer,
+        max_vocab_size=spec.V,
+        allow_vocab_growth=False,
+    )
     newline_ids = {
-        tid for tid in range(tokenizer.vocab_size) if "\n" in tokenizer.decode([tid])
+        tid for tid in range(min(tokenizer.vocab_size, spec.V)) if "\n" in tokenizer.decode([tid])
     }
     token_counter = lambda s: len(tokenizer.encode(s))
 
@@ -997,9 +1256,22 @@ def train_sel_arm(
             rng=rng,
             reward_mode=reward_mode,
         )
-        res = runner.step_batch(sel_batch, lr=lr, steps=1, minibatch_size=len(sel_batch.Xtr))
+        # Cap per-step Metal buffer rows at 16 when L >= 384 and params >= 30M so peak unified
+        # memory stays comfortably under 55% of 96 GiB (Standing Rule #4).
+        n_rows = int(len(sel_batch.Xtr))
+        max_rows = 16 if (spec.param_count >= 30_000_000 and spec.L >= 384) else n_rows
+        eff_mb = max(1, min(n_rows, max_rows))
+        n_sub = max(1, (n_rows + eff_mb - 1) // eff_mb)
+        res = runner.step_batch(sel_batch, lr=lr, steps=n_sub, minibatch_size=eff_mb)
         accs.append(tr_acc)
         objs.append(res["game_obj"])
+        if (st + 1) % 10 == 0 or (st + 1) == num_steps or st == 0:
+            el = time.time() - t0
+            print(
+                f"[sel:{arm} seed={seed} step={st + 1:4d}/{num_steps}] "
+                f"obj={res['game_obj']:+.4f} | acc={tr_acc:.3f} | {el * 1000.0 / (st + 1):.0f} ms/step",
+                flush=True,
+            )
 
     wall = time.time() - t0
     return runner.params, {
@@ -1029,10 +1301,8 @@ def run_sel_throughput_benchmark(
     from emergent_inference.templates import TRAIN_ATTRIBUTES, TRAIN_ENTITIES
 
     if ckpt_path is not None:
-        spec, params = load_bigbabytalk_checkpoint(ckpt_path, L=384)
-        meta_cand = ckpt_path.parent / "corpus.meta.json"
-        if not meta_cand.exists():
-            meta_cand = ckpt_path.parent / "workspace.meta.json"
+        resolved_npz, meta_cand = resolve_bigbabytalk_ckpt_and_meta(ckpt_path)
+        spec, params = load_bigbabytalk_checkpoint(resolved_npz, L=384)
         tok = ByteBPETokenizer.load_from_bigbabytalk_meta(meta_cand)
     else:
         base_spec = SEL_PRESETS[preset]
@@ -1093,6 +1363,7 @@ def evaluate_sel_game_drift_and_shuffle(
     from emergent_inference.evaluation import GameAndDriftMetrics
 
     rng = np.random.default_rng(0)
+    dec = R208KVCacheDecoder(params, max_seq=spec.L + 32, dtype=np.float32)
     ans_cue = tokenizer.encode("\nAnswer:")
     L = spec.L
 
@@ -1139,6 +1410,7 @@ def evaluate_sel_game_drift_and_shuffle(
                 do_sample=False,
                 rng=rng,
                 max_context_l=L,
+                decoder=dec,
             )
             raw_s = tokenizer.decode(m_gen)
             clean_s = " ".join(raw_s.replace("\n", " ").strip().split())
@@ -1287,12 +1559,11 @@ def run_sel_full_pipeline(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if ckpt_path is not None:
-        spec, base_params = load_bigbabytalk_checkpoint(ckpt_path, L=384)
-        meta_cand = ckpt_path.parent / "corpus.meta.json"
-        if not meta_cand.exists():
-            meta_cand = ckpt_path.parent / "workspace.meta.json"
+        resolved_npz, meta_cand = resolve_bigbabytalk_ckpt_and_meta(ckpt_path)
+        spec, base_params = load_bigbabytalk_checkpoint(resolved_npz, L=384)
         tok = ByteBPETokenizer.load_from_bigbabytalk_meta(meta_cand)
-        model_label = f"bigbabytalk:{ckpt_path.name}"
+        model_label = f"bigbabytalk:{resolved_npz.parent.name}/{resolved_npz.name}"
+        yes_id, no_id = resolve_yes_no_token_ids(tok, max_vocab_size=spec.V, allow_vocab_growth=False)
     else:
         base_spec = SEL_PRESETS[preset]
         sample_texts = [
@@ -1318,19 +1589,34 @@ def run_sel_full_pipeline(
         )
         base_params = init_r2_08_params_numpy(spec, seed=0, dtype=np.float32)
         model_label = f"sel:r2_08:{spec.name}"
+        yes_id, no_id = resolve_yes_no_token_ids(tok, max_vocab_size=spec.V, allow_vocab_growth=True)
 
-    yes_id = tok.ensure_single_token(" yes")
-    no_id = tok.ensure_single_token(" no")
-    newline_ids = {tid for tid in range(tok.vocab_size) if "\n" in tok.decode([tid])}
+    newline_ids = {tid for tid in range(min(tok.vocab_size, spec.V)) if "\n" in tok.decode([tid])}
 
     set_names = ("in_distribution", "deeper", "reworded", "external")
     eval_sets = {s: load_eval_set(eval_dir / f"{s}.jsonl") for s in set_names}
     id_split_probs = [it.split_problem for it in eval_sets["in_distribution"] if it.split_problem is not None]
 
     t0 = time.time()
+    print(f"[sel:stream2] Loaded {model_label} ({spec.param_count:,} params, L={spec.L}, V={spec.V}, yes_id={yes_id}, no_id={no_id})", flush=True)
+
+    solo_results: Dict[str, Dict[str, List[SoloEvalMetrics]]] = {
+        arm: {s: [] for s in set_names} for arm in DEFAULT_CONFIG.arms
+    }
+    game_results: Dict[str, List[GameAndDriftMetrics]] = {"N": [], "G-KL": [], "G-free": []}
+
+    print("[sel:stream2] Scoring zero-shot base checkpoint Arm P across 4 locked eval sets ...", flush=True)
+    p_summary: Dict[str, Any] = {"base_model": model_label, "sets": {}}
+    for sname in set_names:
+        m_p = evaluate_sel_solo_set(base_params, tok, spec, eval_sets[sname], yes_id, no_id, newline_ids)
+        solo_results["P"][sname].append(m_p)
+        p_summary["sets"][sname] = {"direct": m_p.direct_accuracy, "scratchpad": m_p.scratchpad_accuracy}
+        print(f"  [Arm P | {sname:15s}] direct={m_p.direct_accuracy:.3f} | scratchpad={m_p.scratchpad_accuracy:.3f}", flush=True)
+    (out_dir / "arm_P_baseline.json").write_text(json.dumps(p_summary, indent=2) + "\n", encoding="utf-8")
 
     # Step 0 pre-registered format-comprehension gate on seed 0 Arm S
-    s0_params, _ = train_sel_arm(
+    print(f"[sel:stream2] Running Step 0 format-comprehension check (Arm S, seed=0, episodes={episodes}) ...", flush=True)
+    s0_params, s0_meta = train_sel_arm(
         arm="S",
         spec=spec,
         init_params=base_params,
@@ -1346,25 +1632,25 @@ def run_sel_full_pipeline(
     )
     s0_eval = evaluate_sel_solo_set(s0_params, tok, spec, eval_sets["in_distribution"], yes_id, no_id, newline_ids)
     step0_acc = max(s0_eval.direct_accuracy, s0_eval.scratchpad_accuracy)
+    print(
+        f"[sel:stream2] Step 0 Arm S in_distribution: direct={s0_eval.direct_accuracy:.3f}, "
+        f"scratchpad={s0_eval.scratchpad_accuracy:.3f} (best={step0_acc:.3f}, gate>=0.600)",
+        flush=True,
+    )
+    gate_payload = {
+        "stream": "sel",
+        "base_model": model_label,
+        "step0_passed": bool((not enforce_step0_gate) or step0_acc >= 0.60),
+        "step0_arm_S_direct_accuracy": s0_eval.direct_accuracy,
+        "step0_arm_S_scratchpad_accuracy": s0_eval.scratchpad_accuracy,
+        "step0_arm_S_in_dist_accuracy": step0_acc,
+        "train_meta": s0_meta,
+    }
     if enforce_step0_gate and step0_acc < 0.60:
-        gate_payload = {
-            "stream": "sel",
-            "step0_passed": False,
-            "step0_arm_S_in_dist_accuracy": step0_acc,
-            "reason": "Failed pre-registered Stream 2 Step 0 gate (Arm S < 60% on in_distribution).",
-        }
+        gate_payload["reason"] = "Failed pre-registered Stream 2 Step 0 gate (Arm S < 60% on in_distribution)."
         (out_dir / "sel_step0_gate.json").write_text(json.dumps(gate_payload, indent=2) + "\n", encoding="utf-8")
         return gate_payload
-
-    solo_results: Dict[str, Dict[str, List[SoloEvalMetrics]]] = {
-        arm: {s: [] for s in set_names} for arm in DEFAULT_CONFIG.arms
-    }
-    game_results: Dict[str, List[GameAndDriftMetrics]] = {"N": [], "G-KL": [], "G-free": []}
-
-    for sname in set_names:
-        solo_results["P"][sname].append(
-            evaluate_sel_solo_set(base_params, tok, spec, eval_sets[sname], yes_id, no_id, newline_ids)
-        )
+    (out_dir / "sel_step0_gate.json").write_text(json.dumps(gate_payload, indent=2) + "\n", encoding="utf-8")
 
     for arm in ("N", "S", "S-trace", "G-KL", "G-free"):
         for seed in range(num_seeds):

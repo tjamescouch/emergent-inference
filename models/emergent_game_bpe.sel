@@ -1,0 +1,52 @@
+-- models/emergent_game_bpe.sel: Six-arm & Menagerie signalling objective for `bigbabytalk` `bpe.sel`
+-- checkpoints (e.g. `A2_80M_bpe` = 84,288,768 weights, `A3_40M_bpe` = 44,634,240 weights).
+--
+-- Backbone matches `bigbabytalk/models/bpe.sel` (`embed + posenc + LayerNorm + ReLU FFN`), paired
+-- with the exact same `MsgMask` / `AnsMask` / `SftMask` credit assignment and Schulman reverse-KL
+-- anchor as `models/emergent_game.sel`.
+
+Dtr = data(Xtr, Ytr, OldNLL, RefNLL, Adv, MsgMask, AnsMask, SftMask)
+Dte = data(Xte, Yte)
+
+pos = linspace(0, L - 1, L)
+M[i, j] = 1e9 ((pos[j] - pos[i]) > 0)
+
+clip(u, lo, hi) = lo + relu(u - lo) - relu(u - hi)
+max2(u, v)      = u + relu(v - u)
+
+embed(v, d)  ? Em[v, d] = \x. Em[x]
+posenc(n, d) ? P[n, d]  = \xs. xs + P
+
+attn(dm, dk, nh) ? Wq[nh, dk, dm], Wk[nh, dk, dm], Wv[nh, dk, dm], Wo[nh, dm, dk] = \xs. y
+  where q[h, i] = Wq[h] norm(xs[i]),
+        k[h, j] = Wk[h] norm(xs[j]),
+        v[h, j] = Wv[h] norm(xs[j]),
+        y[i] = xs[i] + +[h: 0..nh-1] Wo[h] E[j ~ %[j; sqrt(dk)] (M[i, j] - q[h, i] . k[h, j])] v[h, j]
+
+ffn(dm, dh) ? W1[dh, dm], b1[dh], W2[dm, dh], b2[dm] = map(\x. x + W2 relu(W1 norm(x) + b1) + b2)
+out(dm, v)  ? Wo[v, dm] = map(\x. Wo norm(x))
+
+block(dm, dk, nh, dh) = attn(dm, dk, nh) >> ffn(dm, dh)
+net = embed(V, DM) >> posenc(L, DM) >> (block(DM, DK, NH, DH) ** NL) >> out(DM, V)
+
+kl_tok(nll, rnll) = exp(clip(nll - rnll, 0 - 10, 10)) - (nll - rnll) - 1
+pg_surr(nll, onll, a) =
+  (\r. max2(0 - r * a, 0 - clip(r, 1 - EPS, 1 + EPS) * a))
+  (exp(clip(onll - nll, 0 - 10, 10)))
+
+fit = @ E[(x, y, onll, rnll, adv, m_msg, m_ans, m_sft) ~ Dtr]
+  +[i] (m_msg[i] * (pg_surr(nll[i], onll[i], adv[i]) + BETA * kl_tok(nll[i], rnll[i]))
+      + m_ans[i] * pg_surr(nll[i], onll[i], adv[i])
+      + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+fit via adam(0.0001, 1) batch 16 measure 16
+
+game_obj = E[(x, y, onll, rnll, adv, m_msg, m_ans, m_sft) ~ Dtr]
+  +[i] (m_msg[i] * (pg_surr(nll[i], onll[i], adv[i]) + BETA * kl_tok(nll[i], rnll[i]))
+      + m_ans[i] * pg_surr(nll[i], onll[i], adv[i])
+      + ALPHA_SFT * m_sft[i] * nll[i]) / L
+  where logits = net(x),
+        nll[i] = xent(logits[i], y[i])
+
+tok_loss = E[(x, y) ~ Dte] +[i] xent(net(x)[i], y[i]) / L
