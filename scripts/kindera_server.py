@@ -511,6 +511,46 @@ class BigBabyTalkKinderaEngine:
                 "tensors": tensors_out,
             }
 
+    def _extract_2d_layer_matrix_unlocked(
+        self,
+        name: str,
+        *,
+        head: int = -1,
+        mode: str = "w",
+    ) -> Tuple[np.ndarray, List[int], int]:
+        """Extract canonical 2D `[rows, cols]` matrix for a single tensor `name`."""
+        params = self.pg.params
+        raw = np.asarray(params[name], dtype=np.float32)
+        orig_shape = [int(x) for x in raw.shape]
+        if mode == "dw":
+            if name == "out0.Wo":
+                arr = raw - self._anchor_wo
+            elif name == self._w2_key:
+                arr = raw - self._anchor_w2
+            else:
+                arr = np.zeros_like(raw, dtype=np.float32)
+        else:
+            arr = raw
+
+        selected_head = -1
+        if arr.ndim == 3:
+            nh = int(arr.shape[0])
+            if 0 <= head < nh:
+                mat = arr[head]
+                selected_head = int(head)
+            else:
+                if arr.shape[1] > arr.shape[2]:
+                    mat = arr.transpose(1, 0, 2).reshape(arr.shape[1], arr.shape[0] * arr.shape[2])
+                else:
+                    mat = arr.reshape(arr.shape[0] * arr.shape[1], arr.shape[2])
+        elif arr.ndim == 2:
+            mat = arr
+        elif arr.ndim == 1:
+            mat = arr.reshape(1, arr.shape[0])
+        else:
+            mat = arr.reshape(arr.shape[0], -1)
+        return mat, orig_shape, selected_head
+
     def get_weight_slice_bytes(
         self,
         name: str,
@@ -518,47 +558,81 @@ class BigBabyTalkKinderaEngine:
         head: int = -1,
         stride: int = 1,
         mode: str = "w",
+        plane: str = "axial",
+        coord: int = -1,
     ) -> Tuple[bytes, Dict[str, Any]]:
-        """Extract a 2D IEEE-754 float32 slice (`stride=1` = 100% native full resolution) for CT windowing."""
+        """Extract an Axial (`XY`), Coronal (`ZY`), or Sagittal (`ZX`) Multiplanar Reformat float32 slice."""
         with self._lock:
             params = self.pg.params
             if name not in params:
                 raise KeyError(f"Unknown tensor: {name}")
-            raw = np.asarray(params[name], dtype=np.float32)
-            orig_shape = [int(x) for x in raw.shape]
-            if mode == "dw":
-                if name == "out0.Wo":
-                    arr = raw - self._anchor_wo
-                elif name == self._w2_key:
-                    arr = raw - self._anchor_w2
-                else:
-                    arr = np.zeros_like(raw, dtype=np.float32)
-            else:
-                arr = raw
+            nl = int(self.pg.spec.NL)
+            _, grp, layer_idx = self._classify_tensor_name(name, nl)
+            base_mat, orig_shape, selected_head = self._extract_2d_layer_matrix_unlocked(
+                name, head=head, mode=mode
+            )
+            axial_rows, axial_cols = int(base_mat.shape[0]), int(base_mat.shape[1])
+            plane_norm = (plane or "axial").strip().lower()
+            if plane_norm not in ("axial", "coronal", "sagittal"):
+                plane_norm = "axial"
 
-            selected_head = -1
-            if arr.ndim == 3:
-                nh = int(arr.shape[0])
-                if 0 <= head < nh:
-                    mat = arr[head]
-                    selected_head = int(head)
+            stackable_groups = {"Wq", "Wk", "Wv", "Wo", "W1", "b1", "W2", "b2"}
+            used_coord = -1
+            z_depth = 1
+
+            if plane_norm == "axial":
+                mat = base_mat
+                used_coord = max(0, layer_idx)
+                z_depth = nl if grp in stackable_groups else (int(orig_shape[0]) if len(orig_shape) == 3 else 1)
+            elif grp in stackable_groups and nl > 1:
+                prefix = "attn" if grp in ("Wq", "Wk", "Wv", "Wo") else "ffn"
+                z_depth = nl
+                if plane_norm == "coronal":
+                    # Coronal (ZY): fixed input column X = coord, stacked across all Z = 0..NL-1 -> `[NL, axial_rows]`
+                    col_x = (axial_cols // 2) if coord < 0 else max(0, min(axial_cols - 1, int(coord)))
+                    used_coord = col_x
+                    rows_z = []
+                    for b in range(nl):
+                        m_b, _, _ = self._extract_2d_layer_matrix_unlocked(
+                            f"{prefix}{b}.{grp}", head=head, mode=mode
+                        )
+                        rows_z.append(m_b[:, col_x])
+                    mat = np.stack(rows_z, axis=0)
                 else:
-                    # All-heads 2D mosaic: `[NH*DK, DM]` for Wq/Wk/Wv or `[DM, NH*DK]` for Wo (`[NH, DM, DK]`)
-                    if arr.shape[1] > arr.shape[2]:
-                        mat = arr.transpose(1, 0, 2).reshape(arr.shape[1], arr.shape[0] * arr.shape[2])
-                    else:
-                        mat = arr.reshape(arr.shape[0] * arr.shape[1], arr.shape[2])
-            elif arr.ndim == 2:
-                mat = arr
-            elif arr.ndim == 1:
-                mat = arr.reshape(1, arr.shape[0])
+                    # Sagittal (ZX): fixed output row Y = coord, stacked across all Z = 0..NL-1 -> `[NL, axial_cols]`
+                    row_y = (axial_rows // 2) if coord < 0 else max(0, min(axial_rows - 1, int(coord)))
+                    used_coord = row_y
+                    rows_z = []
+                    for b in range(nl):
+                        m_b, _, _ = self._extract_2d_layer_matrix_unlocked(
+                            f"{prefix}{b}.{grp}", head=head, mode=mode
+                        )
+                        rows_z.append(m_b[row_y, :])
+                    mat = np.stack(rows_z, axis=0)
             else:
-                mat = arr.reshape(arr.shape[0], -1)
+                # Non-layered 2D tensor (`embed0.Em [4096, 1792]`, `posenc0.P [2048, 1792]`, `out0.Wo [4096, 1792]`):
+                # partition rows into 32 pseudo-axial slabs `[32, R//32, C]` so Coronal/Sagittal MPR still works!
+                n_slabs = 32 if axial_rows >= 64 and (axial_rows % 32 == 0) else 16
+                slab_h = max(1, axial_rows // n_slabs)
+                vol = base_mat[: n_slabs * slab_h, :].reshape(n_slabs, slab_h, axial_cols)
+                z_depth = n_slabs
+                if plane_norm == "coronal":
+                    col_x = (axial_cols // 2) if coord < 0 else max(0, min(axial_cols - 1, int(coord)))
+                    used_coord = col_x
+                    mat = vol[:, :, col_x]
+                else:
+                    row_y = (slab_h // 2) if coord < 0 else max(0, min(slab_h - 1, int(coord)))
+                    used_coord = row_y
+                    mat = vol[:, row_y, :]
 
             full_rows, full_cols = int(mat.shape[0]), int(mat.shape[1])
             st = max(1, min(16, int(stride)))
             if st > 1:
-                mat_view = mat[:, ::st] if full_rows == 1 else mat[::st, ::st]
+                if plane_norm in ("coronal", "sagittal"):
+                    # Preserve all Z-layer rows (`24` or `32`) while striding the wide axis!
+                    mat_view = mat[:, ::st]
+                else:
+                    mat_view = mat[:, ::st] if full_rows == 1 else mat[::st, ::st]
             else:
                 mat_view = mat
 
@@ -577,6 +651,12 @@ class BigBabyTalkKinderaEngine:
 
             meta = {
                 "name": name,
+                "group": grp,
+                "layer": layer_idx,
+                "plane": plane_norm,
+                "coord": int(used_coord),
+                "z_depth": int(z_depth),
+                "axial_shape": [axial_rows, axial_cols],
                 "mode": "dw" if mode == "dw" else "w",
                 "orig_shape": orig_shape,
                 "full_2d_shape": [full_rows, full_cols],
@@ -840,11 +920,15 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                     head_i = int((qs.get("head") or ["-1"])[0])
                     stride_i = int((qs.get("stride") or ["1"])[0])
                     mode_s = (qs.get("mode") or ["w"])[0].strip().lower()
+                    plane_s = (qs.get("plane") or ["axial"])[0].strip().lower()
+                    coord_i = int((qs.get("coord") or ["-1"])[0])
                     raw_bytes, meta = engine.get_weight_slice_bytes(
                         t_name,
                         head=head_i,
                         stride=stride_i,
                         mode=mode_s,
+                        plane=plane_s,
+                        coord=coord_i,
                     )
                 except KeyError as exc:
                     self._send_json(404, {"error": str(exc)})
