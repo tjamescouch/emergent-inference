@@ -101,6 +101,7 @@ class BigLilyPlayground:
                 self.critic_params = {k[3:]: np.asarray(zc[k], dtype=np.float32) for k in zc.files if k.startswith("p::")}
         self.active_campus: str = "mac" if self.mac_npz.is_file() else "cuda"
         self.params = self.critic_params if self.active_campus == "mac" else self.cuda_params
+        self._sync_context_spec()
 
         self.sam_params: Dict[str, np.ndarray] = {}
         self.sam_model: BigBabyTalkModel | None = None
@@ -148,9 +149,30 @@ class BigLilyPlayground:
                 with np.load(self.mac_npz, allow_pickle=False) as zc:
                     self.critic_params = {k[3:]: np.asarray(zc[k], dtype=np.float32) for k in zc.files if k.startswith("p::")}
                 self.mac_mtime = mt
-                events.append("Mac High (Metacognitive Lexicon & Sentence Critic)")
+                events.append(f"Mac High (L={int(self.critic_params['posenc0.P'].shape[0])})")
         self.params = self.critic_params if self.active_campus == "mac" else self.cuda_params
+        prev_L = self.spec.L
+        self._sync_context_spec()
+        if self.spec.L != prev_L:
+            events.append(f"context window expanded {prev_L} -> {self.spec.L} tokens (~{int(self.spec.L * 3.94):,} chars)")
         return events
+
+    def _sync_context_spec(self) -> None:
+        from dataclasses import replace as _dc_replace
+
+        if "posenc0.P" not in self.params:
+            return
+        active_L = int(self.params["posenc0.P"].shape[0])
+        if active_L != self.spec.L:
+            self.spec = _dc_replace(self.spec, name=f"big_lily_104m_L{active_L}", L=active_L)
+            self.model = BigBabyTalkModel(
+                label=f"big_lily_104m_L{active_L}",
+                arch="bpe_sel",
+                spec=self.spec,
+                params=self.params,
+                tokenizer=self.tokenizer,
+                npz_path=self.mac_npz if self.active_campus == "mac" else self.cuda_npz,
+            )
 
     def stream_reply(
         self,
