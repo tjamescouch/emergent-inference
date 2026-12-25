@@ -141,6 +141,21 @@ class TestKinderaServerFormatting(unittest.TestCase):
         self.assertGreater(meta_dw["l2_norm"], 0.0)
         self.assertEqual(len(raw_dw), dm * d_ff * 4)
 
+        # Multiplanar Reformat (Coronal ZY across layers at fixed Col X, Sagittal ZX across layers at fixed Row Y)
+        raw_cor, meta_cor = eng.get_weight_slice_bytes("ffn1.W2", plane="coronal", coord=10, stride=1)
+        self.assertEqual(meta_cor["plane"], "coronal")
+        self.assertEqual(meta_cor["rows"], nl)
+        self.assertEqual(meta_cor["cols"], dm)
+        arr_cor = np.frombuffer(raw_cor, dtype="<f4").reshape(nl, dm)
+        np.testing.assert_allclose(arr_cor[0], params["ffn0.W2"][:, 10], rtol=0, atol=0)
+
+        raw_sag, meta_sag = eng.get_weight_slice_bytes("ffn1.W2", plane="sagittal", coord=5, stride=1)
+        self.assertEqual(meta_sag["plane"], "sagittal")
+        self.assertEqual(meta_sag["rows"], nl)
+        self.assertEqual(meta_sag["cols"], d_ff)
+        arr_sag = np.frombuffer(raw_sag, dtype="<f4").reshape(nl, d_ff)
+        np.testing.assert_allclose(arr_sag[0], params["ffn0.W2"][5, :], rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()
