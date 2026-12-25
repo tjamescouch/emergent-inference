@@ -66,6 +66,10 @@ from emergent_inference.whisper_chess import (  # noqa: E402
     generate_whisper_chess_episode,
     score_options_shared_prefix_kv,
 )
+from emergent_inference.theory_of_mind_game import (  # noqa: E402
+    TOM_ROLES,
+    build_seven_rung_tom_battery,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -300,6 +304,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /dialect  Watch Big-Lily learn a fresh 4-word village dialect live in-context (Rounds 1..5)")
     print("  /fog      Watch Big-Lily catch an unseen liar in thick fog by remembering Rounds 1..3!")
     print("  /coop     Watch 2-player 3-turn Cooperative Blueprint & Scout Relay (Sam <-> Big-Lily, A15 unseen!)")
+    print("  /tom      Gamified 7-Rung Theory of Mind (who are you / who am I / he / it / thinking / I notice you; '/tom all')")
     print("  /chess    Watch Animal 4 Whisper Chess (Brain whispers 3.0-bit clue < 5-bit move list -> Big-Lily Hand moves!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
@@ -489,6 +494,36 @@ def run_repl(pg: BigLilyPlayground) -> None:
             )["predictions"][0]
             res_c = score_cooperative_quest_outcome(ep_c, sam_step1_room=sam_r1, lily_step2_shrine=lily_s2)
             print(f"    [Turn 3 Execution]    Sam enters={sam_r1} (safe={ep_c.safe_gather_room}, trap={ep_c.hazard_room}) | Lily unlocks={lily_s2} (gold={ep_c.target_shrine}) -> {'JOINT WIN!' if res_c['joint_win'] else 'PARTIAL/MISS'}")
+            continue
+        if line.startswith("/tom"):
+            parts_t = line.split(maxsplit=1)
+            arg_t = parts_t[1].strip().lower() if len(parts_t) == 2 else ""
+            battery = build_seven_rung_tom_battery(heldout=True, seeds_per_role=4)
+            if arg_t == "all":
+                print("  [Animal 15: 7-Rung Deictic & Epistemic Theory-of-Mind Battery | 28 Unseen A15 Probes (25.0% floor)]")
+                by_r: Dict[str, List[bool]] = {}
+                for pr_t in battery:
+                    picked_t, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, pr_t.prompt_text, pr_t.choices, max_seq=256
+                    )
+                    ok_t = picked_t == pr_t.gold_text
+                    by_r.setdefault(pr_t.role, []).append(ok_t)
+                tot_hits = sum(sum(v) for v in by_r.values())
+                for r_k in TOM_ROLES:
+                    vals_r = by_r.get(r_k, [])
+                    print(f"    {r_k:<24}: {sum(vals_r)}/{len(vals_r)} ({100.0 * sum(vals_r) / max(1, len(vals_r)):5.1f}%)")
+                print(f"    OVERALL 7-RUNG ToM      : {tot_hits}/{len(battery)} ({100.0 * tot_hits / len(battery):5.1f}% vs. 25.0% floor)")
+            else:
+                pool_t = [p for p in battery if arg_t and arg_t in p.role] or list(battery)
+                pr_t = rng.choice(pool_t)
+                picked_t, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_t.prompt_text, pr_t.choices, max_seq=256
+                )
+                print(f"  [Animal 15: Mirror Room ToM | Rung={pr_t.role} ({pr_t.subkind}) | Unseen A15 Domain]")
+                for pln in pr_t.prompt_text.splitlines()[:-1]:
+                    print("   ", pln)
+                print(f'    [Big-Lily picks] "{picked_t}"')
+                print(f'    [Oracle ToM]     "{pr_t.gold_text}" -> {"WIN!" if picked_t == pr_t.gold_text else "MISS"}')
             continue
         if line == "/demo" and pg.sam_model is not None:
             ep = generate_grid_map_episode(rng.randrange(1_000_000, 9_000_000))
