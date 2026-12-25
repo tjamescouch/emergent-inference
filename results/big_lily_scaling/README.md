@@ -41,3 +41,64 @@ In [`emergent_inference/grammar_tense_games.py`](../../emergent_inference/gramma
 | — Rung 4: Past-Perfect `before / after` Chronology | `50.0%` | `50.0%` | **`63.3%`** (`+13.3` pts) | Reversed narration vs. causal event order |
 | — Rung 3: Double-Object vs. Prepositional Dative (`to / from / by`) | `50.0%` | `53.3%` | **`53.3%`** | Recipient vs. source role assignment |
 | **`Animal 12` Adverb-Free Irregular & Regular Verb Tense (`3`-way)** | `33.3%` | `24.4%` (`31.1%` direct-only) | **`83.3%`** (`+58.9` pts) | Paired `Think: done / now / later` + direct world-state |
+
+---
+
+## 4. Verbatim Live REPL Excerpts (`scripts/chat_big_kid.py`)
+
+Every architectural change in this thread was driven by chatting directly with the live checkpoints (zero system prompt, zero persona header). Three verbatim transcripts capture both what worked and what broke:
+
+### Excerpt A — Post-Round-1 Tri-Backend DiLoCo (`104.18M`, $L = 512$, `play play play!` repetition stress test)
+
+Earlier, feeding repeated tokens (`"jump jump jump"`) to the `23M` $L = 128$ checkpoint triggered a `"five five five five"` repetition loop, and FedNova $1/H_i$ scaling on the math worker leaked arithmetic templates into casual greetings. After switching to `8%` `norm_bounded_mix` across Mac Metal, Colab T4 CUDA, and Mac CPU (`0.4885 -> 0.3708` nats/char):
+
+```text
+You (to Big-Lily [Mac-High 104M]) > Hello
+Big-Lily [Mac-High] > Hi! I'm Lily. Do you want to play?
+
+You (to Big-Lily [Mac-High 104M]) > Yes!
+Big-Lily [Mac-High] > OK, let's go!
+
+You (to Big-Lily [Mac-High 104M]) > play play play!
+Big-Lily [Mac-High] > Let's make a big tower with blocks and sticks.
+
+You (to Big-Lily [Mac-High 104M]) > ok tower!
+Big-Lily [Mac-High] > No way! That is not fair! You have to share and be nice.
+```
+
+### Excerpt B — Narrow TinyStories Topic Prior (`"where is the house?"` $\rightarrow$ `"That sounds fun."`)
+
+Before expanding the CPU/GPU procedural curriculum beyond basic arithmetic, `Big-Lily` held her identity across $L = 1024$ upscaling (`"My name is James"` $\rightarrow$ `"I am Lily."`) while defaulting to generic TinyStories play agreement on spatial `"where"` questions:
+
+```text
+You (to Big-Lily [Mac-High 104M]) > My name is James
+Big-Lily [Mac-High] > I am Lily.
+
+You (to Big-Lily [Mac-High 104M]) > What do you want to do?
+Big-Lily [Mac-High] > Let's go to our house and have some tea.
+
+You (to Big-Lily [Mac-High 104M]) > where is the house?
+Big-Lily [Mac-High] > That sounds fun.
+```
+
+This directly motivated the six-subject corpus-free procedural schoolhouse (`spatial, science, history, english, math, sel_code`) in `bigbabytalk/procedural_subjects.py`.
+
+### Excerpt C — Post-Quote Storybook Speaker Drift (`Turn 2` Tom & `Turn 4` Third-Party Narrator) $\rightarrow$ Dramatic Play Format
+
+At $L = 1024$ (`Round 2`), formatting multi-turn chat as post-quote storybook prose (`"..." said James.\n"`) exposed an exact causal-order defect: because `"said Lily."` appears *after* the closing quote, a bare opening `"` on Turn 2 leaves the next speaker unconstrained once Lily has already spoken on Turn 1, inviting TinyStories' multi-character cast (`Tom`, `Mom`) into the room:
+
+```text
+You (to Big-Lily [Mac-High 104.6M L=1024]) > Hello?
+Big-Lily [Mac-High L=1024] > Hello! I am Lily.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > Hello Lily!
+Big-Lily [Mac-High L=1024] > Hi, I'm Tom and this is my friend.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > I thought you were Lily!
+Big-Lily [Mac-High L=1024] > Thank you for being kind to me.
+
+You (to Big-Lily [Mac-High 104.6M L=1024]) > any time!
+Big-Lily [Mac-High L=1024] > Goodbye, Lily and Tom! See you soon!
+```
+
+Switching both `scripts/chat_big_kid.py` and the procedural schoolhouse to **dramatic play-style pre-utterance turn framing (`James: ...\nMe:`)** puts the speaker slot *before* every line while using `Me:` (never `Lily:`) so zero persona name tokens leak into the prompt.

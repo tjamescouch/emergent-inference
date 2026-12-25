@@ -195,6 +195,7 @@ class BigLilyPlayground:
         temperature: float = 0.45,
         top_p: float = 0.90,
         rep_penalty: float = 1.18,
+        stop_on_quote: bool = True,
     ) -> str:
         dec = BpeSelKVCacheDecoder(self.params, max_seq=self.spec.L, dtype=np.float32)
         tok = self.tokenizer
@@ -205,6 +206,7 @@ class BigLilyPlayground:
         seen: List[int] = list(ctx_ids)
         rng = np.random.default_rng()
 
+        first_piece = True
         for _ in range(max_new_tokens):
             if dec.pos >= L:
                 break
@@ -232,8 +234,13 @@ class BigLilyPlayground:
             gen_ids.append(nxt)
             seen.append(nxt)
             piece = tok.decode([nxt])
-            if '"' in piece or "\n" in piece:
-                cut_p = piece.split('"', 1)[0].split("\n", 1)[0]
+            if first_piece:
+                piece = piece.lstrip(" ")
+                first_piece = False
+            if "\n" in piece or (stop_on_quote and '"' in piece):
+                cut_p = piece.split("\n", 1)[0]
+                if stop_on_quote:
+                    cut_p = cut_p.split('"', 1)[0]
                 if cut_p.endswith(","):
                     cut_p = cut_p[:-1] + "."
                 if cut_p:
@@ -246,7 +253,10 @@ class BigLilyPlayground:
                 logits = dec.step_token(nxt)
         sys.stdout.write("\n")
         sys.stdout.flush()
-        return tok.decode(gen_ids).split('"', 1)[0].strip()
+        raw_out = tok.decode(gen_ids).split("\n", 1)[0]
+        if stop_on_quote:
+            raw_out = raw_out.split('"', 1)[0]
+        return raw_out.strip()
 
 
 def run_repl(pg: BigLilyPlayground) -> None:
@@ -491,13 +501,17 @@ def run_repl(pg: BigLilyPlayground) -> None:
             print(f"  [Big-Lily 104M picks]   {pred}  (exact BFS={ep.optimal_action}) -> {'WIN!' if pred == ep.optimal_action else 'MISS'}")
             continue
 
+        # Turn 1 (`not history`): bare opening `"` so zero persona name ("Lily") ever leaks into the prompt!
+        # Turn 2+ (`history` non-empty): pre-quote `Lily said, "` in native BPE tokens (`stop_on_quote=True`),
+        # locking Turn 2+ to first-person Lily immediately without unseen `Me:` colon-token artifacts!
         verb = "asked" if line.endswith("?") else "said"
-        cur = f'"{line}" {verb} James.\n"'
+        lead_cue = '"' if not history else 'Lily said, "'
+        cur = f'"{line}" {verb} James.\n{lead_cue}'
         budget = pg.spec.L - 84
         used = len(pg.tokenizer.encode(cur))
         kept: List[str] = []
         for pu, pv, pk in reversed(history):
-            seg = f'"{pu}" {pv} James.\n"{pk}" said Lily.\n'
+            seg = f'"{pu}" {pv} James.\nLily said, "{pk}"\n'
             sl = len(pg.tokenizer.encode(seg))
             if used + sl > budget:
                 break
@@ -511,11 +525,11 @@ def run_repl(pg: BigLilyPlayground) -> None:
             pg.params = pg.cuda_params
             sys.stdout.write("Big-Lily [CUDA University] > ")
             sys.stdout.flush()
-            rep_c = pg.stream_reply(full_p)
+            rep_c = pg.stream_reply(full_p, stop_on_quote=True)
             pg.params = pg.critic_params
             sys.stdout.write("Big-Lily [Mac High]        > ")
             sys.stdout.flush()
-            rep_m = pg.stream_reply(full_p)
+            rep_m = pg.stream_reply(full_p, stop_on_quote=True)
             pg.params = old_p
             chosen_rep = rep_m if pg.active_campus == "mac" else rep_c
             if chosen_rep:
@@ -524,7 +538,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
             tag_out = f"Mac-High L={pg.spec.L}" if pg.active_campus == "mac" else f"CUDA-Uni L={pg.spec.L}"
             sys.stdout.write(f"Big-Lily [{tag_out}] > ")
             sys.stdout.flush()
-            rep = pg.stream_reply(full_p)
+            rep = pg.stream_reply(full_p, stop_on_quote=True)
             if rep:
                 history.append((line, verb, rep))
 
@@ -539,7 +553,7 @@ def main() -> int:
     pg = BigLilyPlayground(Path(args.bundle))
     if args.smoke_test:
         sys.stdout.write(f"[smoke] Unprompted Big-Lily ({pg.active_param_count()/1e6:.2f}M, L={pg.spec.L}): ")
-        pg.stream_reply('"What is your name?" asked James.\n"', temperature=0.0)
+        pg.stream_reply('"What is your name?" asked James.\n"', temperature=0.0, stop_on_quote=True)
         ep_d = generate_incontext_dialect_episode(42, heldout_words=True)
         pd = score_candidate_answers(pg.model, pg.params, [ep_d.prompt_text], VILLAGE_ROOMS, [ep_d.optimal_action])["predictions"][0]
         print(f"[smoke] 5-Round A15 In-Context Dialect ({len(pg.tokenizer.encode(ep_d.prompt_text))} tok): pred={pd} (gold={ep_d.optimal_action})")
