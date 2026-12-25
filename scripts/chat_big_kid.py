@@ -164,16 +164,23 @@ class BigLilyPlayground:
                 with np.load(self.mac_npz, allow_pickle=False) as zc:
                     self.critic_params = {k[3:]: np.asarray(zc[k], dtype=np.float32) for k in zc.files if k.startswith("p::")}
                 self.mac_mtime = mt
-                events.append(f"Mac High (L={int(self.critic_params['posenc0.P'].shape[0])})")
+                n_m = sum(v.size for v in self.critic_params.values()) / 1e6
+                events.append(f"Mac High ({n_m:.1f}M, L={int(self.critic_params['posenc0.P'].shape[0])})")
         self.params = self.critic_params if self.active_campus == "mac" else self.cuda_params
         prev_L = self.spec.L
+        prev_NL = self.spec.NL
         self._sync_context_spec()
+        if self.spec.NL != prev_NL:
+            events.append(f"depth scaled {prev_NL} -> {self.spec.NL} blocks ({self.active_param_count()/1e6:.2f}M weights)")
         if self.spec.L != prev_L:
-            events.append(f"context window expanded {prev_L} -> {self.spec.L} tokens (~{int(self.spec.L * 3.94):,} chars)")
+            events.append(f"context window expanded {prev_L} -> {self.spec.L} tokens (~{int(self.spec.L * 3.945):,} chars)")
         return events
 
     def active_param_count(self) -> int:
         return int(sum(v.size for v in self.params.values()))
+
+    def persona_title(self) -> str:
+        return "Bigger-Lily" if (self.spec.NL >= 20 or self.spec.L >= 2048) else "Big-Lily"
 
     def _sync_context_spec(self) -> None:
         from dataclasses import replace as _dc_replace
@@ -181,9 +188,11 @@ class BigLilyPlayground:
         if "posenc0.P" not in self.params:
             return
         active_L = int(self.params["posenc0.P"].shape[0])
-        self.spec = _dc_replace(self.spec, name=f"big_lily_L{active_L}", L=active_L)
+        active_NL = sum(1 for k in self.params if k.startswith("attn") and k.endswith(".Wq")) or self.spec.NL
+        lbl = f"bigger_lily_L{active_L}" if (active_NL >= 20 or active_L >= 2048) else f"big_lily_L{active_L}"
+        self.spec = _dc_replace(self.spec, name=lbl, L=active_L, NL=active_NL)
         self.model = BigBabyTalkModel(
-            label=f"big_lily_L{active_L}",
+            label=lbl,
             arch="bpe_sel",
             spec=self.spec,
             params=self.params,
@@ -274,8 +283,8 @@ def run_repl(pg: BigLilyPlayground) -> None:
 
     print("=" * 94)
     print(
-        f"Big-Lily L={pg.spec.L} REPL  : {rec['small_params']:,} -> {n_params:,} weights "
-        f"(HyperClone + Interleaved Depth, L={pg.spec.L} [~{approx_chars:,} chars])"
+        f"{pg.persona_title()} L={pg.spec.L} REPL  : {rec['small_params']:,} -> {n_params:,} weights "
+        f"(HyperClone NL={pg.spec.NL}, L={pg.spec.L} [~{approx_chars:,} chars])"
     )
     print(
         f"Step-0 Exact Parity   : max|d_logit|_f64 = {rec['step0_max_abs_logit_diff_f64']:.2e} | "
@@ -328,7 +337,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
             else (f"Mac-High {m_tag}" if pg.active_campus == "mac" else f"CUDA-Uni {m_tag}")
         )
         try:
-            line = input(f"\nYou (to Big-Lily [{campus_lbl}]) > ").strip()
+            line = input(f"\nYou (to {pg.persona_title()} [{campus_lbl}]) > ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nBye!")
             break
@@ -571,7 +580,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
                 history.append((line, verb, chosen_rep))
         else:
             tag_out = f"Mac-High L={pg.spec.L}" if pg.active_campus == "mac" else f"CUDA-Uni L={pg.spec.L}"
-            sys.stdout.write(f"Big-Lily [{tag_out}] > ")
+            sys.stdout.write(f"{pg.persona_title()} [{tag_out}] > ")
             sys.stdout.flush()
             rep = pg.stream_reply(full_p, stop_on_quote=True)
             if rep:
