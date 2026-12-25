@@ -125,7 +125,7 @@ class Sel2MetalDreamBpeRunner:
         self.seed = int(seed)
         self.sel_source = sel_source
         self.shapes = spec.param_shapes()
-        st_dt = np.float32 if self.backend == "metal-f32" else np.float64
+        st_dt = np.float32 if self.backend in ("metal-f32", "cuda-f32", "cuda-tc") else np.float64
         self.state_dtype = st_dt
         self.params = {k: np.array(params[k], dtype=st_dt, copy=True) for k in self.shapes}
         self.opt_m = {k: np.zeros(sh, dtype=st_dt) for k, sh in self.shapes.items()}
@@ -142,7 +142,8 @@ class Sel2MetalDreamBpeRunner:
     ) -> Dict[str, float]:
         n_rows = int(batch.Xtr.shape[0])
         eff_b = max(1, min(n_rows, int(minibatch_size)))
-        via = f"fit via adam({float(lr):.8g}, {int(steps)}) batch {eff_b} measure {n_rows}"
+        meas_n = max(1, min(n_rows, max(eff_b, 16)))
+        via = f"fit via adam({float(lr):.8g}, {int(steps)}) batch {eff_b} measure {meas_n}"
 
         payload = self.spec.sel_dims_payload()
         payload["BETA"] = np.asarray(self.beta, dtype=np.float64)
@@ -177,7 +178,6 @@ class Sel2MetalDreamBpeRunner:
                     "run",
                     str(sel_path),
                     "fit",
-                    "dream_obj",
                     "tok_loss",
                     "--data",
                     str(in_npz),
@@ -197,6 +197,8 @@ class Sel2MetalDreamBpeRunner:
                 raise RuntimeError(
                     f"dream_bpe.sel failed ({proc.returncode}):\n{(proc.stderr or proc.stdout).strip()}"
                 )
+            import re as _re
+            _m_obj = _re.search(r"objective:?\s+([-+0-9.eE]+)", proc.stdout or "")
             with np.load(out_npz, allow_pickle=False) as z:
                 self.params = {
                     pname: np.asarray(z[f"fit.{pname}"], dtype=self.state_dtype).reshape(pshape)
@@ -211,8 +213,8 @@ class Sel2MetalDreamBpeRunner:
                         pname: np.asarray(z[f"fit.opt_v.{pname}"], dtype=self.state_dtype).reshape(pshape)
                         for pname, pshape in self.shapes.items()
                     }
-                dream_val = float(np.asarray(z["dream_obj"]).reshape(-1)[0])
                 tok_val = float(np.asarray(z["tok_loss"]).reshape(-1)[0])
+                dream_val = float(_m_obj.group(1)) if _m_obj else tok_val
 
         self.cur_step += int(steps)
         return {"dream_obj": dream_val, "tok_loss": tok_val}

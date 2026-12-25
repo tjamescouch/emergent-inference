@@ -44,8 +44,20 @@ from emergent_inference.upscale_incontext import (  # noqa: E402
     generate_incontext_reputation_tom_episode,
 )
 from emergent_inference.wake_sleep_village import VILLAGE_ROOMS  # noqa: E402
+from emergent_inference.lexicon_critic import (  # noqa: E402
+    SentenceErrorEpisode,
+    compute_word_internal_cohesion_logprob,
+    format_sentence_error_prompt,
+    format_word_meaning_prompt,
+    format_word_real_prompt,
+)
+from emergent_inference.grammar_tense_games import (  # noqa: E402
+    generate_reversible_grammar_episode,
+    generate_tense_world_state_episode,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
+DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
 DEFAULT_TWINS_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/twin_kids_lily_sam")
 
 
@@ -78,6 +90,18 @@ class BigLilyPlayground:
             npz_path=self.bundle_dir / "big_lily_104m_L512.npz",
         )
 
+        self.cuda_npz = self.bundle_dir / "big_lily_104m_L512.npz"
+        self.mac_npz = DEFAULT_CRITIC_BUNDLE / "big_lily_lexicon_critic.npz"
+        self.cuda_mtime = self.cuda_npz.stat().st_mtime if self.cuda_npz.is_file() else 0.0
+        self.mac_mtime = self.mac_npz.stat().st_mtime if self.mac_npz.is_file() else 0.0
+        self.cuda_params = self.params
+        self.critic_params = self.params
+        if self.mac_npz.is_file():
+            with np.load(self.mac_npz, allow_pickle=False) as zc:
+                self.critic_params = {k[3:]: np.asarray(zc[k], dtype=np.float32) for k in zc.files if k.startswith("p::")}
+        self.active_campus: str = "mac" if self.mac_npz.is_file() else "cuda"
+        self.params = self.critic_params if self.active_campus == "mac" else self.cuda_params
+
         self.sam_params: Dict[str, np.ndarray] = {}
         self.sam_model: BigBabyTalkModel | None = None
         if (self.twins_dir / "sam_unified.npz").is_file():
@@ -103,6 +127,30 @@ class BigLilyPlayground:
                 tokenizer=self.tokenizer,
                 npz_path=self.twins_dir / "sam_unified.npz",
             )
+
+    def maybe_hot_reload(self, force: bool = False) -> List[str]:
+        """Auto-reload fresh checkpoints as they arrive from CUDA University or Mac High!"""
+        events: List[str] = []
+        if self.cuda_npz.is_file():
+            mt = self.cuda_npz.stat().st_mtime
+            if force or mt > self.cuda_mtime:
+                with np.load(self.cuda_npz, allow_pickle=False) as z:
+                    self.cuda_params = {k[3:]: np.asarray(z[k], dtype=np.float32) for k in z.files if k.startswith("p::")}
+                self.cuda_mtime = mt
+                step_lbl = "latest"
+                up = self.bundle_dir / "university_progress.json"
+                if up.is_file():
+                    step_lbl = f"step {json.loads(up.read_text()).get('current_step', '?')}"
+                events.append(f"CUDA University ({step_lbl})")
+        if self.mac_npz.is_file():
+            mt = self.mac_npz.stat().st_mtime
+            if force or mt > self.mac_mtime:
+                with np.load(self.mac_npz, allow_pickle=False) as zc:
+                    self.critic_params = {k[3:]: np.asarray(zc[k], dtype=np.float32) for k in zc.files if k.startswith("p::")}
+                self.mac_mtime = mt
+                events.append("Mac High (Metacognitive Lexicon & Sentence Critic)")
+        self.params = self.critic_params if self.active_campus == "mac" else self.cuda_params
+        return events
 
     def stream_reply(
         self,
@@ -193,6 +241,14 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("-" * 90)
     print("Commands:")
     print("  Type anything to chat with 104.18M Big-Lily (rolling 512-token memory, zero persona prompt!)")
+    print("  /cuda     Switch chat to latest CUDA University Big-Lily (auto-hot-reloads new semesters!)")
+    print("  /mac      Switch chat to Mac High Big-Lily (Vocabulary & Sentence-Error Critic)")
+    print("  /compare  Ask BOTH CUDA University & Mac High Big-Lily your next line side-by-side!")
+    print("  /reload   Check disk for freshly mirrored CUDA University / Mac High checkpoints")
+    print("  /word <w> Ask Big-Lily if <w> is a real English word (+ her internal subword surprise & meaning!)")
+    print("  /fix <s>  Ask Big-Lily to find & fix the broken word in any sentence <s> (or say 'none')!")
+    print("  /tense    Watch Big-Lily solve an adverb-free Irregular/Regular Tense World-State puzzle!")
+    print("  /grammar  Watch Big-Lily unravel Active/Passive, Relative Clauses, or Past-Perfect Timeline!")
     print("  /dialect  Watch Big-Lily learn a fresh 4-word village dialect live in-context (Rounds 1..5)")
     print("  /fog      Watch Big-Lily catch an unseen liar in thick fog by remembering Rounds 1..3!")
     print("  /demo     Watch 23M Sam whisper 3 map words to 104.18M Big-Lily")
@@ -201,10 +257,15 @@ def run_repl(pg: BigLilyPlayground) -> None:
 
     history: List[Tuple[str, str, str]] = []
     rng = random.Random()
+    compare_next = False
 
     while True:
+        reloaded = pg.maybe_hot_reload(force=False)
+        if reloaded:
+            print(f"\n[hot-reload] Fresh checkpoint(s) arrived on disk and loaded: {', '.join(reloaded)}!")
+        campus_lbl = "BOTH CUDA-Uni & Mac-High" if compare_next else ("Mac-High 104M" if pg.active_campus == "mac" else "CUDA-Uni 104M")
         try:
-            line = input("\nYou (to Big-Lily 104M) > ").strip()
+            line = input(f"\nYou (to Big-Lily [{campus_lbl}]) > ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nBye!")
             break
@@ -216,6 +277,86 @@ def run_repl(pg: BigLilyPlayground) -> None:
         if line == "/reset":
             history.clear()
             print("[cleared 512-token conversation memory]")
+            continue
+        if line == "/cuda":
+            pg.active_campus = "cuda"
+            pg.params = pg.cuda_params
+            compare_next = False
+            print("[switched active brain to CUDA University Big-Lily (big_lily_104m_L512.npz)]")
+            continue
+        if line == "/mac":
+            pg.active_campus = "mac"
+            pg.params = pg.critic_params
+            compare_next = False
+            print("[switched active brain to Mac High Big-Lily (big_lily_lexicon_critic.npz)]")
+            continue
+        if line == "/reload":
+            ev = pg.maybe_hot_reload(force=True)
+            print(f"[reloaded checkpoints: {', '.join(ev) if ev else 'none'}]")
+            continue
+        if line == "/compare":
+            compare_next = True
+            print("[next message will be answered side-by-side by CUDA University AND Mac High Big-Lily!]")
+            continue
+        if line.startswith("/word "):
+            w_q = line[len("/word ") :].strip().strip('"').strip("'")
+            if not w_q:
+                continue
+            verdict = score_candidate_answers(pg.model, pg.critic_params, [format_word_real_prompt(w_q)], ("yes", "no"), ["yes"])["predictions"][0]
+            cohesion = compute_word_internal_cohesion_logprob(pg.model, pg.critic_params, w_q)
+            sub_pcs = [pg.tokenizer.decode([tid]) for tid in pg.tokenizer.encode(" " + w_q)]
+            print(f"  [Word Check: \"{w_q}\" | BPE subwords={sub_pcs} | Internal cohesion={cohesion:.2f} log-p]")
+            print(f"  [Big-Lily Verbal Verdict] {verdict.upper()} ({'REAL English word!' if verdict == 'yes' else 'FAKE / Jabberwocky chimera!'})")
+            if verdict == "yes":
+                old_p = pg.params
+                pg.params = pg.critic_params
+                sys.stdout.write("  [Big-Lily Meaning]        ")
+                sys.stdout.flush()
+                pg.stream_reply(format_word_meaning_prompt(w_q) + " ", temperature=0.0, max_new_tokens=28)
+                pg.params = old_p
+            continue
+        if line.startswith("/fix "):
+            sent_q = line[len("/fix ") :].strip()
+            if not sent_q:
+                continue
+            toks_clean = [t.strip(".,!?;:\"'") for t in sent_q.split() if t.strip(".,!?;:\"'")]
+            cands = tuple(list(dict.fromkeys(toks_clean))[:10] + ["none"])
+            ep_tmp = SentenceErrorEpisode(
+                category="semantic",
+                sentence=sent_q,
+                context_passage="",
+                candidate_words=cands,
+                error_word="none",
+                fix_word="ok",
+                split="eval_A15",
+            )
+            err_pred = score_candidate_answers(pg.model, pg.critic_params, [format_sentence_error_prompt(ep_tmp)], cands, ["none"])["predictions"][0]
+            print(f"  [Sentence Check] {sent_q}")
+            if err_pred == "none":
+                print("  [Big-Lily Critic] Error: NONE (sentence looks clean!)")
+            else:
+                old_p = pg.params
+                pg.params = pg.critic_params
+                sys.stdout.write(f"  [Big-Lily Critic] Error word = \"{err_pred}\" | Suggested fix -> ")
+                sys.stdout.flush()
+                pg.stream_reply(format_sentence_error_prompt(ep_tmp) + f" {err_pred} | Fix: ", temperature=0.0, max_new_tokens=12)
+                pg.params = old_p
+            continue
+        if line == "/tense":
+            ep_t = generate_tense_world_state_episode(rng.randrange(1_000_000, 9_000_000), heldout=True)
+            pred_t = score_candidate_answers(pg.model, pg.critic_params, [ep_t.prompt_text], ep_t.actions, [ep_t.optimal_action])["predictions"][0]
+            print(f"  [Adverb-Free Tense World-State | {ep_t.rung} | Unseen A15 Verbs!]")
+            for ln in ep_t.prompt_text.splitlines()[:-1]:
+                print("   ", ln)
+            print(f"  [Big-Lily Mac-High] {pred_t}  (gold={ep_t.optimal_action}) -> {'WIN!' if pred_t == ep_t.optimal_action else 'MISS'}")
+            continue
+        if line == "/grammar":
+            ep_g = generate_reversible_grammar_episode(rng.randrange(1_000_000, 9_000_000), heldout=True)
+            pred_g = score_candidate_answers(pg.model, pg.critic_params, [ep_g.prompt_text], ep_g.actions, [ep_g.optimal_action])["predictions"][0]
+            print(f"  [Reversible Grammar & Chronology | Rung: {ep_g.rung} | Unseen A15 Entities!]")
+            for ln in ep_g.prompt_text.splitlines()[:-1]:
+                print("   ", ln)
+            print(f"  [Big-Lily Mac-High] {pred_g}  (gold={ep_g.optimal_action}) -> {'WIN!' if pred_g == ep_g.optimal_action else 'MISS'}")
             continue
         if line == "/dialect":
             ep = generate_incontext_dialect_episode(rng.randrange(1_000_000, 9_000_000), heldout_words=True)
@@ -257,11 +398,29 @@ def run_repl(pg: BigLilyPlayground) -> None:
             kept.append(seg)
             used += sl
         kept.reverse()
-        sys.stdout.write("Big-Lily (104M) > ")
-        sys.stdout.flush()
-        rep = pg.stream_reply("".join(kept) + cur)
-        if rep:
-            history.append((line, verb, rep))
+        full_p = "".join(kept) + cur
+        if compare_next:
+            compare_next = False
+            old_p = pg.params
+            pg.params = pg.cuda_params
+            sys.stdout.write("Big-Lily [CUDA University] > ")
+            sys.stdout.flush()
+            rep_c = pg.stream_reply(full_p)
+            pg.params = pg.critic_params
+            sys.stdout.write("Big-Lily [Mac High]        > ")
+            sys.stdout.flush()
+            rep_m = pg.stream_reply(full_p)
+            pg.params = old_p
+            chosen_rep = rep_m if pg.active_campus == "mac" else rep_c
+            if chosen_rep:
+                history.append((line, verb, chosen_rep))
+        else:
+            tag_out = "Mac-High" if pg.active_campus == "mac" else "CUDA-Uni"
+            sys.stdout.write(f"Big-Lily [{tag_out}] > ")
+            sys.stdout.flush()
+            rep = pg.stream_reply(full_p)
+            if rep:
+                history.append((line, verb, rep))
 
 
 def main() -> int:
