@@ -32,7 +32,7 @@ for cand_pkg_root in (REPO_ROOT, REPO_ROOT / "src"):
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from emergent_inference.menagerie import BpeSelKVCacheDecoder  # noqa: E402
+from emergent_inference.menagerie import BpeSelKVCacheDecoder, _layernorm_np  # noqa: E402
 from chat_big_kid import (  # noqa: E402
     DEFAULT_BIG_BUNDLE,
     BigLilyPlayground,
@@ -184,6 +184,20 @@ class BigBabyTalkKinderaEngine:
     def __init__(self, bundle_dir: Path = DEFAULT_BIG_BUNDLE) -> None:
         self._lock = threading.Lock()
         self.pg = BigLilyPlayground(bundle_dir)
+        self._nl = int(self.pg.spec.NL)
+        self._w2_key = f"ffn{self._nl - 1}.W2"
+        self._anchor_w2 = np.array(self.pg.params[self._w2_key], dtype=np.float32, copy=True)
+        self._anchor_wo = np.array(self.pg.params["out0.Wo"], dtype=np.float32, copy=True)
+        self._last_nf: np.ndarray | None = None
+        self._last_ffn_act: np.ndarray | None = None
+        self._last_gen_ids: List[int] = []
+        self._update_count = 0
+        self._last_reward = 0.0
+        self._last_action_text = "boot"
+        self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
+        self._last_mech: Dict[str, Any] = {}
+        # Run a quick warm forward probe so `/v1/mech_interp` has real activations immediately on page load
+        self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
 
     def _select_params_and_limit(self, requested_model: str) -> Tuple[Dict[str, np.ndarray], int, str]:
         low = (requested_model or "").strip().lower()
@@ -193,6 +207,231 @@ class BigBabyTalkKinderaEngine:
         return self.pg.params, int(self.pg.spec.L), (
             "bigger-lily-202m" if self.pg.spec.L >= 2048 else "big-lily-104m"
         )
+
+    def _refresh_anchors_if_reloaded_unlocked(self) -> None:
+        prev_mtime = self.pg.mac_mtime
+        self.pg.maybe_hot_reload(force=False)
+        if self.pg.mac_mtime != prev_mtime:
+            self._nl = int(self.pg.spec.NL)
+            self._w2_key = f"ffn{self._nl - 1}.W2"
+            self._anchor_w2 = np.array(self.pg.params[self._w2_key], dtype=np.float32, copy=True)
+            self._anchor_wo = np.array(self.pg.params["out0.Wo"], dtype=np.float32, copy=True)
+            self._update_count = 0
+            self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
+
+    def _capture_probe_unlocked(self, prompt_str: str) -> np.ndarray:
+        """Run exact 20-layer forward pass while recording per-layer residual, attention, and ReLU matrices."""
+        params = self.pg.params
+        L = int(self.pg.spec.L)
+        tok = self.pg.tokenizer
+        ids = np.asarray(tok.encode(prompt_str)[-min(512, L - 4) :], dtype=np.int64).ravel()
+        if ids.shape[0] == 0:
+            ids = np.asarray([0], dtype=np.int64)
+        T = int(ids.shape[0])
+        nl = int(self.pg.spec.NL)
+        Em = np.asarray(params["embed0.Em"], dtype=np.float32)
+        P = np.asarray(params["posenc0.P"], dtype=np.float32)
+        dm = Em.shape[1]
+        nh, dk, _ = params["attn0.Wq"].shape
+        hd = nh * dk
+        inv_sqrt_dk = np.float32(1.0 / (dk ** 0.5))
+
+        h = Em[ids] + P[:T]
+        future = np.triu(np.ones((T, T), dtype=bool), 1)[None, :, :]
+        act_rows: List[List[float]] = []
+        attn_rows: List[List[float]] = []
+        relu_pct: List[float] = []
+        last_ffn_act = np.zeros((params[f"ffn{nl - 1}.W2"].shape[1],), dtype=np.float32)
+
+        n_blocks = 32
+        blk_sz = max(1, dm // n_blocks)
+
+        for b in range(nl):
+            n1 = _layernorm_np(h)
+            Wq = np.asarray(params[f"attn{b}.Wq"], dtype=np.float32).reshape(hd, dm)
+            Wk = np.asarray(params[f"attn{b}.Wk"], dtype=np.float32).reshape(hd, dm)
+            Wv = np.asarray(params[f"attn{b}.Wv"], dtype=np.float32).reshape(hd, dm)
+            Wo = np.asarray(params[f"attn{b}.Wo"], dtype=np.float32).transpose(1, 0, 2).reshape(dm, hd)
+
+            q = (n1 @ Wq.T).reshape(T, nh, dk).transpose(1, 0, 2)
+            k = (n1 @ Wk.T).reshape(T, nh, dk).transpose(1, 0, 2)
+            v = (n1 @ Wv.T).reshape(T, nh, dk).transpose(1, 0, 2)
+            scores = ((q @ k.transpose(0, 2, 1)) - np.float32(1e9) * future) * inv_sqrt_dk
+            mx = np.max(scores, axis=-1, keepdims=True)
+            ex = np.exp(scores - mx)
+            probs = ex / np.sum(ex, axis=-1, keepdims=True)
+            # Last-token attention concentration across all 16 heads (`max_j P[h, T-1, j]`)
+            head_focus = probs[:, -1, :].max(axis=-1)
+            attn_rows.append([round(float(x), 4) for x in head_focus])
+
+            att = (probs @ v).transpose(1, 0, 2).reshape(T, hd)
+            h = h + att @ Wo.T
+
+            n2 = _layernorm_np(h)
+            W1 = np.asarray(params[f"ffn{b}.W1"], dtype=np.float32)
+            b1 = np.asarray(params[f"ffn{b}.b1"], dtype=np.float32)
+            W2 = np.asarray(params[f"ffn{b}.W2"], dtype=np.float32)
+            b2 = np.asarray(params[f"ffn{b}.b2"], dtype=np.float32)
+            act = np.maximum(n2 @ W1.T + b1, np.float32(0.0))
+            relu_pct.append(round(float((act[-1] > 0).mean() * 100.0), 1))
+            if b == nl - 1:
+                last_ffn_act = act[-1].copy()
+            h = h + act @ W2.T + b2
+
+            # Block-mean signed residual activation across 32 channel groups on final token
+            h_last = h[-1, : n_blocks * blk_sz].reshape(n_blocks, blk_sz).mean(axis=1)
+            act_rows.append([round(float(x), 4) for x in h_last])
+
+        nf = _layernorm_np(h[-1]).astype(np.float32)
+        Wo_out = np.asarray(params["out0.Wo"], dtype=np.float32)
+        logits = Wo_out @ nf
+        self._last_nf = nf
+        self._last_ffn_act = last_ffn_act
+        self._rebuild_mech_snapshot_unlocked(act_rows, attn_rows, relu_pct, logits, T)
+        return logits
+
+    def _rebuild_mech_snapshot_unlocked(
+        self,
+        act_rows: List[List[float]],
+        attn_rows: List[List[float]],
+        relu_pct: List[float],
+        logits: np.ndarray,
+        seq_len: int,
+    ) -> None:
+        cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
+        cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+        w_slice = cur_w2[:24, :32]
+        cum_dw_slice = (cur_w2[:24, :32] - self._anchor_w2[:24, :32]) * 1e4
+        step_dw_slice = self._last_step_dw * 1e4
+
+        dw_w2_norm = float(np.linalg.norm(cur_w2 - self._anchor_w2))
+        dw_wo_norm = float(np.linalg.norm(cur_wo - self._anchor_wo))
+
+        # Top-5 token probabilities at the decision point
+        lg64 = logits.astype(np.float64)
+        probs = np.exp(lg64 - np.max(lg64))
+        probs /= np.sum(probs)
+        top_idx = np.argsort(-probs)[:5]
+        top_tokens = [
+            {
+                "token": repr(self.pg.tokenizer.decode([int(i)]))[1:-1],
+                "prob": round(float(probs[int(i)]), 4),
+            }
+            for i in top_idx
+        ]
+
+        self._last_mech = {
+            "ok": True,
+            "model": "bigger-lily-202m",
+            "parameters": self.pg.active_param_count(),
+            "layers": int(self.pg.spec.NL),
+            "d_model": int(cur_w2.shape[0]),
+            "n_heads": int(self.pg.params["attn0.Wq"].shape[0]),
+            "seq_tokens": seq_len,
+            "weight_layer": self._w2_key,
+            "activation_matrix": act_rows,          # [20 layers x 32 neuron groups]
+            "attention_head_matrix": attn_rows,     # [20 layers x 16 heads]
+            "relu_active_pct": relu_pct,            # [20 layers]
+            "weight_matrix": [[round(float(v), 5) for v in row] for row in w_slice],
+            "delta_w_matrix": [[round(float(v), 4) for v in row] for row in cum_dw_slice],
+            "step_delta_w_matrix": [[round(float(v), 4) for v in row] for row in step_dw_slice],
+            "update_count": self._update_count,
+            "last_reward": round(float(self._last_reward), 2),
+            "last_action": self._last_action_text,
+            "delta_w_frobenius": round(dw_w2_norm + dw_wo_norm, 6),
+            "delta_w2_norm": round(dw_w2_norm, 6),
+            "delta_wo_norm": round(dw_wo_norm, 6),
+            "top_tokens": top_tokens,
+            "timestamp_ms": int(time.time() * 1000),
+        }
+
+    def get_mech_interp(self) -> Dict[str, Any]:
+        with self._lock:
+            if not self._last_mech:
+                self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+            return dict(self._last_mech)
+
+    def apply_reward_weight_update(
+        self,
+        reward: float,
+        action_text: str = "",
+        lr: float = 3.5e-4,
+        reset_weights: bool = False,
+    ) -> Dict[str, Any]:
+        """Apply a live reward-modulated policy-gradient ΔW update to `out0.Wo` and `ffn19.W2`."""
+        with self._lock:
+            if reset_weights:
+                self.pg.params[self._w2_key] = np.array(self._anchor_w2, dtype=np.float32, copy=True)
+                self.pg.params["out0.Wo"] = np.array(self._anchor_wo, dtype=np.float32, copy=True)
+                self._update_count = 0
+                self._last_reward = 0.0
+                self._last_action_text = "reset to Round-24 anchor"
+                self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
+                self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+                return dict(self._last_mech)
+
+            if self._last_nf is None or self._last_ffn_act is None:
+                self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+
+            nf = self._last_nf
+            ffn_act = self._last_ffn_act
+            assert nf is not None and ffn_act is not None
+
+            cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+            cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
+
+            logits = cur_wo @ nf
+            lg64 = logits.astype(np.float64)
+            probs = np.exp(lg64 - np.max(lg64))
+            probs = (probs / np.sum(probs)).astype(np.float32)
+
+            act_ids = (
+                self.pg.tokenizer.encode(" " + action_text.strip())[:8]
+                if action_text.strip()
+                else self._last_gen_ids[:8]
+            )
+            if not act_ids:
+                act_ids = [int(np.argmax(probs))]
+
+            # Exact REINFORCE log-prob score function: sum_t (e_{y_t} - p) / T
+            grad_logits = np.zeros_like(probs)
+            for tid in act_ids:
+                grad_logits[int(tid) % grad_logits.shape[0]] += 1.0
+                grad_logits -= probs
+            grad_logits /= float(len(act_ids))
+
+            scaled_r = float(np.clip(reward / 5.0, -2.0, 2.5))
+            eff_lr = float(np.clip(lr, 1e-5, 2e-3))
+
+            # 1. Readout projection update: ΔWo = η * r * (grad_logits ⊗ nf^T)
+            d_wo = (eff_lr * scaled_r) * np.outer(grad_logits, nf)
+            # 2. Backprop through readout into Layer-19 FFN output matrix: ΔW2 = η * r * ((Wo^T grad_logits) ⊗ ffn_act^T)
+            d_h = cur_wo.T @ grad_logits
+            # Normalize d_h for crisp, bounded per-turn plasticity across FFN channels
+            dh_norm = float(np.linalg.norm(d_h))
+            if dh_norm > 1e-6:
+                d_h = d_h / dh_norm
+            d_w2 = (eff_lr * 1.8 * scaled_r) * np.outer(d_h, ffn_act)
+
+            # Elastic anchor regularization (`0.996`) so multi-hour gameplay stays fluent
+            new_wo = self._anchor_wo + 0.996 * (cur_wo - self._anchor_wo) + d_wo
+            new_w2 = self._anchor_w2 + 0.996 * (cur_w2 - self._anchor_w2) + d_w2
+            self.pg.params["out0.Wo"] = new_wo
+            self.pg.params[self._w2_key] = new_w2
+
+            self._last_step_dw = d_w2[:24, :32].copy()
+            self._update_count += 1
+            self._last_reward = float(reward)
+            self._last_action_text = action_text.strip() or "turn"
+
+            # Refresh snapshot matrices with updated weights
+            prev_act = self._last_mech.get("activation_matrix", [])
+            prev_attn = self._last_mech.get("attention_head_matrix", [])
+            prev_relu = self._last_mech.get("relu_active_pct", [])
+            prev_seq = int(self._last_mech.get("seq_tokens", 16))
+            new_logits = new_wo @ nf
+            self._rebuild_mech_snapshot_unlocked(prev_act, prev_attn, prev_relu, new_logits, prev_seq)
+            return dict(self._last_mech)
 
     def health(self) -> Dict[str, Any]:
         with self._lock:
@@ -240,7 +479,7 @@ class BigBabyTalkKinderaEngine:
     ) -> Tuple[str, int, Iterable[str]]:
         """Prefill and stream decoded BPE pieces under the engine lock."""
         with self._lock:
-            self.pg.maybe_hot_reload(force=False)
+            self._refresh_anchors_if_reloaded_unlocked()
             params, L, canonical_model = self._select_params_and_limit(requested_model)
             cap_new = max(16, min(int(max_new_tokens or 80), min(128, L // 3)))
             prompt_str = format_kindera_messages_to_bpe_prompt(
@@ -249,6 +488,8 @@ class BigBabyTalkKinderaEngine:
                 context_limit=L,
                 reserve_new_tokens=cap_new,
             )
+            if canonical_model.startswith("bigger-lily") or canonical_model.startswith("big-lily"):
+                self._capture_probe_unlocked(prompt_str)
             tok = self.pg.tokenizer
             ctx_ids = tok.encode(prompt_str)[-(L - cap_new - 2) :]
             prompt_tokens = len(ctx_ids)
@@ -256,6 +497,7 @@ class BigBabyTalkKinderaEngine:
             dec = BpeSelKVCacheDecoder(params, max_seq=L, dtype=np.float32)
             logits = dec.prefill(ctx_ids)
             seen: List[int] = list(ctx_ids)
+            gen_ids: List[int] = []
             rng = np.random.default_rng()
             pieces: List[str] = []
             first_piece = True
@@ -285,6 +527,7 @@ class BigBabyTalkKinderaEngine:
                         probs = mask / np.sum(mask)
                     nxt = int(rng.choice(len(probs), p=probs))
                 seen.append(nxt)
+                gen_ids.append(nxt)
                 piece = tok.decode([nxt])
                 if first_piece:
                     piece = piece.lstrip(" ")
@@ -301,6 +544,7 @@ class BigBabyTalkKinderaEngine:
                 if dec.pos < L:
                     logits = dec.step_token(nxt)
 
+            self._last_gen_ids = gen_ids
             return canonical_model, prompt_tokens, pieces
 
 
@@ -323,6 +567,9 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
             self.wfile.flush()
 
         def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/v1/mech_interp"):
+                self._send_json(200, engine.get_mech_interp())
+                return
             if self.path.startswith("/health") or self.path == "/v1/models":
                 info = engine.health()
                 if self.path == "/v1/models":
@@ -349,6 +596,16 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 body = json.loads(raw.decode("utf-8"))
             except Exception as exc:
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            if self.path.startswith("/v1/mech_interp/update"):
+                out = engine.apply_reward_weight_update(
+                    reward=float(body.get("reward", 0.0)),
+                    action_text=str(body.get("action_text", "")),
+                    lr=float(body.get("lr", 3.5e-4)),
+                    reset_weights=bool(body.get("reset_weights", False)),
+                )
+                self._send_json(200, out)
                 return
 
             if self.path.startswith("/v1/embeddings"):
