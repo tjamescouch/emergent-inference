@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
+from urllib.parse import parse_qs, urlparse
 import uuid
 
 import numpy as np
@@ -199,6 +200,7 @@ class BigBabyTalkKinderaEngine:
         self._last_action_text = "boot"
         self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
         self._last_mech: Dict[str, Any] = {}
+        self._static_tensor_stats: Dict[str, Dict[str, float]] = {}
         # Run a quick warm forward probe so `/v1/mech_interp` has real activations immediately on page load
         self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
 
@@ -257,6 +259,7 @@ class BigBabyTalkKinderaEngine:
             self._anchor_wo = np.array(self.pg.params["out0.Wo"], dtype=np.float32, copy=True)
             self._update_count = 0
             self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
+            self._static_tensor_stats = {}
 
     def _capture_probe_unlocked(self, prompt_str: str) -> np.ndarray:
         """Run exact 20-layer forward pass while recording per-layer residual, attention, and ReLU matrices."""
@@ -389,6 +392,210 @@ class BigBabyTalkKinderaEngine:
             if not self._last_mech:
                 self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
             return dict(self._last_mech)
+
+    @staticmethod
+    def _classify_tensor_name(name: str, nl: int) -> Tuple[int, str, int]:
+        """Return `(sort_rank, group, layer_index)` for logical axial ordering."""
+        if name == "embed0.Em":
+            return (0, "embed", -1)
+        if name == "posenc0.P":
+            return (1, "posenc", -1)
+        m_attn = re.match(r"^attn(\d+)\.(Wq|Wk|Wv|Wo)$", name)
+        if m_attn:
+            b = int(m_attn.group(1))
+            sub = m_attn.group(2)
+            sub_ord = {"Wq": 0, "Wk": 1, "Wv": 2, "Wo": 3}[sub]
+            return (10 + b * 10 + sub_ord, sub, b)
+        m_ffn = re.match(r"^ffn(\d+)\.(W1|b1|W2|b2)$", name)
+        if m_ffn:
+            b = int(m_ffn.group(1))
+            sub = m_ffn.group(2)
+            sub_ord = {"W1": 4, "b1": 5, "W2": 6, "b2": 7}[sub]
+            return (10 + b * 10 + sub_ord, sub, b)
+        if name == "out0.Wo":
+            return (10 + nl * 10 + 1, "out", nl)
+        return (9999, "other", -1)
+
+    @staticmethod
+    def _fast_tensor_summary(arr: np.ndarray) -> Dict[str, float]:
+        flat = np.asarray(arr, dtype=np.float32).ravel()
+        n = int(flat.size)
+        if n == 0:
+            return {"min": 0.0, "max": 0.0, "mean": 0.0, "std": 0.0, "l2_norm": 0.0}
+        # Stride-sample huge static tensors (>1M) for sub-millisecond catalog response while keeping exact L2 scaling
+        step = max(1, n // 262144)
+        sample = flat[::step] if step > 1 else flat
+        f_min = float(np.min(sample))
+        f_max = float(np.max(sample))
+        f_mean = float(np.mean(sample, dtype=np.float64))
+        f_std = float(np.std(sample, dtype=np.float64))
+        l2_est = float(np.linalg.norm(sample.astype(np.float64)) * (step ** 0.5))
+        return {
+            "min": round(f_min, 6),
+            "max": round(f_max, 6),
+            "mean": round(f_mean, 6),
+            "std": round(f_std, 6),
+            "l2_norm": round(l2_est, 4),
+        }
+
+    def get_weights_catalog(self) -> Dict[str, Any]:
+        """Enumerate all parameter tensors in the active model for the CT-Scanner viewer."""
+        with self._lock:
+            self._refresh_anchors_if_reloaded_unlocked()
+            params = self.pg.params
+            nl = int(self.pg.spec.NL)
+            cache = getattr(self, "_static_tensor_stats", None)
+            if cache is None:
+                cache = {}
+                self._static_tensor_stats = cache
+
+            ordered_keys = sorted(
+                params.keys(),
+                key=lambda k: (self._classify_tensor_name(k, nl)[0], k),
+            )
+            plastic_set = {"out0.Wo", self._w2_key}
+            tensors_out: List[Dict[str, Any]] = []
+            for k in ordered_keys:
+                arr = np.asarray(params[k], dtype=np.float32)
+                _, grp, layer_idx = self._classify_tensor_name(k, nl)
+                is_plastic = k in plastic_set
+                if is_plastic or k not in cache:
+                    stats = self._fast_tensor_summary(arr)
+                    if not is_plastic:
+                        cache[k] = stats
+                else:
+                    stats = cache[k]
+
+                delta_norm = 0.0
+                if k == "out0.Wo":
+                    delta_norm = round(float(np.linalg.norm(arr - self._anchor_wo)), 6)
+                elif k == self._w2_key:
+                    delta_norm = round(float(np.linalg.norm(arr - self._anchor_w2)), 6)
+
+                is_3d = arr.ndim == 3
+                tensors_out.append(
+                    {
+                        "name": k,
+                        "shape": [int(x) for x in arr.shape],
+                        "numel": int(arr.size),
+                        "layer": layer_idx,
+                        "group": grp,
+                        "is_3d_heads": is_3d,
+                        "n_heads": int(arr.shape[0]) if is_3d else 0,
+                        "has_delta": is_plastic,
+                        "delta_norm": delta_norm,
+                        **stats,
+                    }
+                )
+
+            em_shape = params["embed0.Em"].shape if "embed0.Em" in params else (0, 0)
+            pos_shape = params["posenc0.P"].shape if "posenc0.P" in params else (0, 0)
+            wq_shape = params["attn0.Wq"].shape if "attn0.Wq" in params else (0, 0, 0)
+            w1_shape = params["ffn0.W1"].shape if "ffn0.W1" in params else (0, 0)
+            is_biggest = self.pg.active_param_count() >= 500_000_000
+            return {
+                "ok": True,
+                "model": self._canonical_model_id_unlocked(),
+                "persona": "Biggest-Lily" if is_biggest else self.pg.persona_title(),
+                "total_parameters": int(self.pg.active_param_count()),
+                "total_tensors": len(tensors_out),
+                "layers": nl,
+                "d_model": int(em_shape[1]),
+                "vocab_size": int(em_shape[0]),
+                "context_length": int(pos_shape[0]),
+                "n_heads": int(wq_shape[0]),
+                "d_head": int(wq_shape[1]),
+                "d_ffn": int(w1_shape[0]),
+                "update_count": int(self._update_count),
+                "plastic_tensors": [self._w2_key, "out0.Wo"],
+                "tensors": tensors_out,
+            }
+
+    def get_weight_slice_bytes(
+        self,
+        name: str,
+        *,
+        head: int = -1,
+        stride: int = 1,
+        mode: str = "w",
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        """Extract a 2D IEEE-754 float32 slice (`stride=1` = 100% native full resolution) for CT windowing."""
+        with self._lock:
+            params = self.pg.params
+            if name not in params:
+                raise KeyError(f"Unknown tensor: {name}")
+            raw = np.asarray(params[name], dtype=np.float32)
+            orig_shape = [int(x) for x in raw.shape]
+            if mode == "dw":
+                if name == "out0.Wo":
+                    arr = raw - self._anchor_wo
+                elif name == self._w2_key:
+                    arr = raw - self._anchor_w2
+                else:
+                    arr = np.zeros_like(raw, dtype=np.float32)
+            else:
+                arr = raw
+
+            selected_head = -1
+            if arr.ndim == 3:
+                nh = int(arr.shape[0])
+                if 0 <= head < nh:
+                    mat = arr[head]
+                    selected_head = int(head)
+                else:
+                    # All-heads 2D mosaic: `[NH*DK, DM]` for Wq/Wk/Wv or `[DM, NH*DK]` for Wo (`[NH, DM, DK]`)
+                    if arr.shape[1] > arr.shape[2]:
+                        mat = arr.transpose(1, 0, 2).reshape(arr.shape[1], arr.shape[0] * arr.shape[2])
+                    else:
+                        mat = arr.reshape(arr.shape[0] * arr.shape[1], arr.shape[2])
+            elif arr.ndim == 2:
+                mat = arr
+            elif arr.ndim == 1:
+                mat = arr.reshape(1, arr.shape[0])
+            else:
+                mat = arr.reshape(arr.shape[0], -1)
+
+            full_rows, full_cols = int(mat.shape[0]), int(mat.shape[1])
+            st = max(1, min(16, int(stride)))
+            if st > 1:
+                mat_view = mat[:, ::st] if full_rows == 1 else mat[::st, ::st]
+            else:
+                mat_view = mat
+
+            contig = np.ascontiguousarray(mat_view, dtype="<f4")
+            flat = contig.ravel()
+            if flat.size > 0:
+                f_min = float(np.min(flat))
+                f_max = float(np.max(flat))
+                f_mean = float(np.mean(flat, dtype=np.float64))
+                f_std = float(np.std(flat, dtype=np.float64))
+                l2 = float(np.linalg.norm(flat.astype(np.float64)))
+                sub = flat[:: max(1, flat.size // 131072)]
+                p01, p99 = [float(x) for x in np.percentile(sub, [1.0, 99.0])]
+            else:
+                f_min = f_max = f_mean = f_std = l2 = p01 = p99 = 0.0
+
+            meta = {
+                "name": name,
+                "mode": "dw" if mode == "dw" else "w",
+                "orig_shape": orig_shape,
+                "full_2d_shape": [full_rows, full_cols],
+                "rows": int(contig.shape[0]),
+                "cols": int(contig.shape[1]),
+                "stride": st,
+                "head": selected_head,
+                "numel_returned": int(contig.size),
+                "numel_full_2d": int(full_rows * full_cols),
+                "min": f_min,
+                "max": f_max,
+                "mean": f_mean,
+                "std": f_std,
+                "l2_norm": l2,
+                "p01": p01,
+                "p99": p99,
+                "update_count": int(self._update_count),
+            }
+            return contig.tobytes(), meta
 
     def apply_reward_weight_update(
         self,
@@ -539,7 +746,7 @@ class BigBabyTalkKinderaEngine:
                 context_limit=L,
                 reserve_new_tokens=cap_new,
             )
-            if canonical_model.startswith("bigger-lily") or canonical_model.startswith("big-lily"):
+            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")):
                 self._capture_probe_unlocked(prompt_str)
             tok = self.pg.tokenizer
             ctx_ids = tok.encode(prompt_str)[-(L - cap_new - 2) :]
@@ -618,17 +825,56 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
             self.wfile.flush()
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path.startswith("/v1/mech_interp"):
+            parsed = urlparse(self.path)
+            route = parsed.path
+            if route == "/v1/weights/catalog":
+                self._send_json(200, engine.get_weights_catalog())
+                return
+            if route == "/v1/weights/slice":
+                qs = parse_qs(parsed.query)
+                t_name = (qs.get("name") or [""])[0].strip()
+                if not t_name:
+                    self._send_json(400, {"error": "Missing ?name= query parameter"})
+                    return
+                try:
+                    head_i = int((qs.get("head") or ["-1"])[0])
+                    stride_i = int((qs.get("stride") or ["1"])[0])
+                    mode_s = (qs.get("mode") or ["w"])[0].strip().lower()
+                    raw_bytes, meta = engine.get_weight_slice_bytes(
+                        t_name,
+                        head=head_i,
+                        stride=stride_i,
+                        mode=mode_s,
+                    )
+                except KeyError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(raw_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Tensor-Meta", json.dumps(meta))
+                self.send_header("Access-Control-Expose-Headers", "X-Tensor-Meta")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw_bytes)
+                self.wfile.flush()
+                return
+            if route.startswith("/v1/mech_interp"):
                 self._send_json(200, engine.get_mech_interp())
                 return
-            if self.path.startswith("/health") or self.path == "/v1/models":
+            if route.startswith("/health") or route == "/v1/models":
                 info = engine.health()
-                if self.path == "/v1/models":
+                if route == "/v1/models":
                     self._send_json(
                         200,
                         {
                             "object": "list",
                             "data": [
+                                {"id": "biggest-lily-943m", "object": "model", "owned_by": "bigbabytalk"},
                                 {"id": "bigger-lily-202m", "object": "model", "owned_by": "bigbabytalk"},
                                 {"id": "big-lily-104m", "object": "model", "owned_by": "bigbabytalk"},
                                 {"id": "lily-23m", "object": "model", "owned_by": "bigbabytalk"},
