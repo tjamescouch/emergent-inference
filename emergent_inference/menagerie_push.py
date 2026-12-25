@@ -1604,7 +1604,7 @@ def run_full_menagerie_push(
     rl_rounds: int = 3,
     rl_steps_per_round: int = 12,
     out_json_path: Path = REPO_ROOT / "runs" / "menagerie" / "menagerie_push.json",
-    out_md_path: Path = REPO_ROOT / "docs" / "MENAGERIE_PUSH.md",
+    out_md_path: Path = REPO_ROOT / "results" / "menagerie" / "README.md",
 ) -> Dict[str, Any]:
     """Run all four extended Menagerie experiments on `ckpt_paths` and write JSON + prose Markdown."""
     print("=== [1/4] Solving Animal 7 (Crawford-Sobel 1982 Cheap-Talk) in Pure SEL (menagerie_cheap_talk.sel) ===", flush=True)

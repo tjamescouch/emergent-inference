@@ -277,7 +277,7 @@ def build_parser() -> argparse.ArgumentParser:
     pmen.add_argument("--skip-step1", action="store_true")
     pmen.add_argument("--skip-game1", action="store_true")
     pmen.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "menagerie"))
-    pmen.add_argument("--results-md", default=str(REPO_ROOT / "docs" / "RESULTS_MENAGERIE.md"))
+    pmen.add_argument("--results-md", default=str(REPO_ROOT / "results" / "menagerie" / "README.md"))
 
     pabl = sub.add_parser(
         "ablate-sel",
@@ -307,7 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
     ppush.add_argument("--rl-rounds", type=int, default=3)
     ppush.add_argument("--rl-steps-per-round", type=int, default=12)
     ppush.add_argument("--out-json", default=str(REPO_ROOT / "runs" / "menagerie" / "menagerie_push.json"))
-    ppush.add_argument("--out-md", default=str(REPO_ROOT / "docs" / "MENAGERIE_PUSH.md"))
+    ppush.add_argument("--out-md", default=str(REPO_ROOT / "results" / "menagerie" / "README.md"))
 
     return parser
 

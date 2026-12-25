@@ -2,7 +2,7 @@
 
 Can a small pretrained language model (~100M parameters) that already knows English acquire **transferable deductive inference** by playing a cooperative split-premise communication game under reinforcement learning, with no labelled reasoning traces?
 
-This repository implements the pre-registered experimental protocol in [docs/PLAN.md](docs/PLAN.md), the chronological lab notebook in [**docs/RUNNING_LOG.md**](docs/RUNNING_LOG.md), the multi-game Hint-Ladder & RISC signalling extension in [docs/MENAGERIE.md](docs/MENAGERIE.md) (with narrative findings in [docs/PRELIMINARY_MENAGERIE.md](docs/PRELIMINARY_MENAGERIE.md), [docs/RESULTS_MENAGERIE.md](docs/RESULTS_MENAGERIE.md), the extended cheap-talk, Theory-of-Mind, and scaling study in [docs/MENAGERIE_PUSH.md](docs/MENAGERIE_PUSH.md), and the unified persistent Twin-Kid self-identity, pronoun, and split-math study in [docs/TWIN_KIDS.md](docs/TWIN_KIDS.md)), and the related-work synthesis in [docs/RELATED.md](docs/RELATED.md).
+This repository implements the pre-registered experimental protocol in [docs/PLAN.md](docs/PLAN.md), the compiled study reports in [**results/README.md**](results/README.md) ([**results/menagerie/**](results/menagerie/README.md), [**results/twins_and_dreams/**](results/twins_and_dreams/README.md), and [**results/big_lily_scaling/**](results/big_lily_scaling/README.md)), the chronological lab notebook in [**docs/RUNNING_LOG.md**](docs/RUNNING_LOG.md), the multi-game Hint-Ladder & RISC signalling specification in [docs/MENAGERIE.md](docs/MENAGERIE.md), and the related-work synthesis in [docs/RELATED.md](docs/RELATED.md).
 
 ## Experimental Overview
 
@@ -89,7 +89,7 @@ make sel-reproduce SEL_ARGS="--ckpt /path/to/bigbabytalk/r2_08_best.npz --preset
 - [ ] **Phase 1:** Generator v2, forward-chaining solver, near-miss splitter, template parser, property tests, bag-of-words check, 20,000-problem relational shortcut battery (`tests/test_shortcuts.py`), and regenerated v2 evaluation sets *(all 44 tests passing; awaiting Gate 1 sign-off)*
 - [ ] **Phase 2:** Throughput benchmark, depth-1 budget pilot, baseline `P`, seed-0 `N` and `S`, depth-1 `G-KL` KL-coefficient sweep *(Stream 1 & Stream 2 CPU rehearsals passing; awaiting Mac Studio GPU/Metal clearance)*
 - [ ] **Phase 3:** Pre-registration lock commit + full 6-arm $\times$ 5-seed training *(runner & lock verification implemented and CPU-rehearsed for both streams)*
-- [ ] **Phase 4:** Full evaluation, lookback reference breakdown, drift & message-shuffle checks, [docs/RESULTS.md](docs/RESULTS.md) / `docs/RESULTS_SEL.md` *(implemented and CPU-rehearsed)*
+- [ ] **Phase 4:** Full evaluation, lookback reference breakdown, drift & message-shuffle checks, [results/README.md](results/README.md) / `docs/RESULTS.md` *(implemented and CPU-rehearsed)*
 
 ## License & Third-Party Attributions
 

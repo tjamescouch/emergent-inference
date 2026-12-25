@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Interactive `L = 512` REPL for `Big-Lily` (`104,181,504` parameters, upscaled `4.53x` from `23.01M` `Lily`).
+"""Interactive auto-context (`L = 512 / 1024+`) REPL for `Big-Lily` (`~104.6M` parameters, upscaled from `23.01M` `Lily`).
 
 Demonstrates:
-  - Weight-baked self-name (`"My name is Lily."`, `0` system-prompt hints) preserved across `23M -> 104.18M` upscaling,
-  - `4x` longer rolling multi-turn conversation memory (`L = 512` tokens = `~2,020` characters!),
+  - Weight-baked self-name (`"My name is Lily."`, `0` system-prompt hints) preserved across `23M -> 104.6M` upscaling,
+  - Dynamic rolling multi-turn conversation memory (`L = 1024` tokens = `~4,040` characters, auto-detected from `posenc0.P`),
   - `/dialect` : Live 5-Round In-Context Village Codebook game (`~272` tokens, unseen `A15` words — impossible at `L=128`!),
   - `/fog`     : Live 4-Round Fog-Liar Reputation game (`~282` tokens, unseen `A15` speaker names, NO lantern in Round 4!),
-  - `/demo`    : Preserved 3-Word Trap-Map navigation (`Sam 23M` whispers -> `Big-Lily 104.18M` picks the safe road!).
+  - `/demo`    : Preserved 3-Word Trap-Map navigation (`Sam 23M` whispers -> `Big-Lily` picks the safe road!).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import random
 import sys
@@ -157,22 +158,24 @@ class BigLilyPlayground:
             events.append(f"context window expanded {prev_L} -> {self.spec.L} tokens (~{int(self.spec.L * 3.94):,} chars)")
         return events
 
+    def active_param_count(self) -> int:
+        return int(sum(v.size for v in self.params.values()))
+
     def _sync_context_spec(self) -> None:
         from dataclasses import replace as _dc_replace
 
         if "posenc0.P" not in self.params:
             return
         active_L = int(self.params["posenc0.P"].shape[0])
-        if active_L != self.spec.L:
-            self.spec = _dc_replace(self.spec, name=f"big_lily_104m_L{active_L}", L=active_L)
-            self.model = BigBabyTalkModel(
-                label=f"big_lily_104m_L{active_L}",
-                arch="bpe_sel",
-                spec=self.spec,
-                params=self.params,
-                tokenizer=self.tokenizer,
-                npz_path=self.mac_npz if self.active_campus == "mac" else self.cuda_npz,
-            )
+        self.spec = _dc_replace(self.spec, name=f"big_lily_L{active_L}", L=active_L)
+        self.model = BigBabyTalkModel(
+            label=f"big_lily_L{active_L}",
+            arch="bpe_sel",
+            spec=self.spec,
+            params=self.params,
+            tokenizer=self.tokenizer,
+            npz_path=self.mac_npz if self.active_campus == "mac" else self.cuda_npz,
+        )
 
     def stream_reply(
         self,
@@ -241,11 +244,14 @@ def run_repl(pg: BigLilyPlayground) -> None:
     sp = pg.manifest["skill_preservation"]
     ic_d = pg.manifest["incontext_5round_dialect_A15_unseen_words"]
     ic_r = pg.manifest["incontext_4round_fog_liar_reputation_A15_unseen_names"]
+    script_mtime = THIS_FILE.stat().st_mtime if THIS_FILE.is_file() else 0.0
+    n_params = pg.active_param_count()
+    approx_chars = int(round(pg.spec.L * 3.945))
 
-    print("=" * 90)
+    print("=" * 94)
     print(
-        f"Big-Lily L=512 REPL   : {rec['small_params']:,} -> {rec['big_params']:,} weights "
-        f"({rec['scale_factor']}x HyperClone + Interleaved Depth, L=512 [~2,020 chars])"
+        f"Big-Lily L={pg.spec.L} REPL  : {rec['small_params']:,} -> {n_params:,} weights "
+        f"(HyperClone + Interleaved Depth, L={pg.spec.L} [~{approx_chars:,} chars])"
     )
     print(
         f"Step-0 Exact Parity   : max|d_logit|_f64 = {rec['step0_max_abs_logit_diff_f64']:.2e} | "
@@ -254,38 +260,46 @@ def run_repl(pg: BigLilyPlayground) -> None:
     )
     print(
         f"5-Round Village Code  : 23M@L128={ic_d['small_23M_L128_truncated']*100:.1f}% -> "
-        f"104M@L512={ic_d['big_104M_L512_post_incontext_training']*100:.1f}% (A15 Unseen Words!)"
+        f"Big-Lily={ic_d['big_104M_L512_post_incontext_training']*100:.1f}% (A15 Unseen Words!)"
     )
     print(
         f"4-Round Fog-Liar ToM  : 23M@L128={ic_r['small_23M_L128_truncated']*100:.1f}% -> "
-        f"104M@L512={ic_r['big_104M_L512_post_incontext_training']*100:.1f}% (A15 Unseen Names, NO lantern!)"
+        f"Big-Lily={ic_r['big_104M_L512_post_incontext_training']*100:.1f}% (A15 Unseen Names, NO lantern!)"
     )
-    print("-" * 90)
+    print("-" * 94)
     print("Commands:")
-    print("  Type anything to chat with 104.18M Big-Lily (rolling 512-token memory, zero persona prompt!)")
-    print("  /cuda     Switch chat to latest CUDA University Big-Lily (auto-hot-reloads new semesters!)")
-    print("  /mac      Switch chat to Mac High Big-Lily (Vocabulary & Sentence-Error Critic)")
-    print("  /compare  Ask BOTH CUDA University & Mac High Big-Lily your next line side-by-side!")
-    print("  /reload   Check disk for freshly mirrored CUDA University / Mac High checkpoints")
+    print(f"  Type anything to chat with {n_params/1e6:.2f}M Big-Lily (rolling {pg.spec.L}-token memory, zero persona prompt!)")
+    print("  /cuda     Switch chat to latest CUDA/DiLoCo Big-Lily (auto-hot-reloads every sync round!)")
+    print("  /mac      Switch chat to Mac High / DiLoCo Big-Lily")
+    print("  /compare  Ask BOTH checkpoints your next line side-by-side!")
+    print("  /reload   Check disk for freshly mirrored DiLoCo / CUDA / Mac checkpoints")
     print("  /word <w> Ask Big-Lily if <w> is a real English word (+ her internal subword surprise & meaning!)")
     print("  /fix <s>  Ask Big-Lily to find & fix the broken word in any sentence <s> (or say 'none')!")
     print("  /tense    Watch Big-Lily solve an adverb-free Irregular/Regular Tense World-State puzzle!")
     print("  /grammar  Watch Big-Lily unravel Active/Passive, Relative Clauses, or Past-Perfect Timeline!")
     print("  /dialect  Watch Big-Lily learn a fresh 4-word village dialect live in-context (Rounds 1..5)")
     print("  /fog      Watch Big-Lily catch an unseen liar in thick fog by remembering Rounds 1..3!")
-    print("  /demo     Watch 23M Sam whisper 3 map words to 104.18M Big-Lily")
-    print("  /reset    Clear 512-token conversation memory          /quit     Exit")
-    print("=" * 90)
+    print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
+    print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
+    print("=" * 94)
 
     history: List[Tuple[str, str, str]] = []
     rng = random.Random()
     compare_next = False
 
     while True:
+        if THIS_FILE.is_file() and THIS_FILE.stat().st_mtime > script_mtime + 0.5:
+            print("\n[auto-restart] chat_big_kid.py updated on disk — reloading REPL script...")
+            os.execv(sys.executable, [sys.executable, *sys.argv])
         reloaded = pg.maybe_hot_reload(force=False)
         if reloaded:
             print(f"\n[hot-reload] Fresh checkpoint(s) arrived on disk and loaded: {', '.join(reloaded)}!")
-        campus_lbl = "BOTH CUDA-Uni & Mac-High" if compare_next else ("Mac-High 104M" if pg.active_campus == "mac" else "CUDA-Uni 104M")
+        m_tag = f"{pg.active_param_count()/1e6:.1f}M L={pg.spec.L}"
+        campus_lbl = (
+            f"BOTH CUDA & Mac {m_tag}"
+            if compare_next
+            else (f"Mac-High {m_tag}" if pg.active_campus == "mac" else f"CUDA-Uni {m_tag}")
+        )
         try:
             line = input(f"\nYou (to Big-Lily [{campus_lbl}]) > ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -298,19 +312,21 @@ def run_repl(pg: BigLilyPlayground) -> None:
             break
         if line == "/reset":
             history.clear()
-            print("[cleared 512-token conversation memory]")
+            print(f"[cleared {pg.spec.L}-token conversation memory]")
             continue
         if line == "/cuda":
             pg.active_campus = "cuda"
             pg.params = pg.cuda_params
+            pg._sync_context_spec()
             compare_next = False
-            print("[switched active brain to CUDA University Big-Lily (big_lily_104m_L512.npz)]")
+            print(f"[switched active brain to CUDA/DiLoCo Big-Lily (L={pg.spec.L})]")
             continue
         if line == "/mac":
             pg.active_campus = "mac"
             pg.params = pg.critic_params
+            pg._sync_context_spec()
             compare_next = False
-            print("[switched active brain to Mac High Big-Lily (big_lily_lexicon_critic.npz)]")
+            print(f"[switched active brain to Mac-High/DiLoCo Big-Lily (L={pg.spec.L})]")
             continue
         if line == "/reload":
             ev = pg.maybe_hot_reload(force=True)
@@ -413,7 +429,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
         used = len(pg.tokenizer.encode(cur))
         kept: List[str] = []
         for pu, pv, pk in reversed(history):
-            seg = f'"{pu}" {pv} James.\n"{pk}" said the friend.\n'
+            seg = f'"{pu}" {pv} James.\n"{pk}" said Lily.\n'
             sl = len(pg.tokenizer.encode(seg))
             if used + sl > budget:
                 break
@@ -437,7 +453,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
             if chosen_rep:
                 history.append((line, verb, chosen_rep))
         else:
-            tag_out = "Mac-High" if pg.active_campus == "mac" else "CUDA-Uni"
+            tag_out = f"Mac-High L={pg.spec.L}" if pg.active_campus == "mac" else f"CUDA-Uni L={pg.spec.L}"
             sys.stdout.write(f"Big-Lily [{tag_out}] > ")
             sys.stdout.flush()
             rep = pg.stream_reply(full_p)
@@ -446,7 +462,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Interactive L=512 REPL for upscaled 104.18M Big-Lily.")
+    ap = argparse.ArgumentParser(description="Interactive auto-context REPL for upscaled Big-Lily.")
     ap.add_argument("--bundle", default=str(DEFAULT_BIG_BUNDLE))
     ap.add_argument("--smoke-test", action="store_true")
     ap.add_argument("--no-repl", action="store_true")
@@ -454,7 +470,7 @@ def main() -> int:
 
     pg = BigLilyPlayground(Path(args.bundle))
     if args.smoke_test:
-        sys.stdout.write("[smoke] Unprompted Big-Lily (104.18M, L=512): ")
+        sys.stdout.write(f"[smoke] Unprompted Big-Lily ({pg.active_param_count()/1e6:.2f}M, L={pg.spec.L}): ")
         pg.stream_reply('"What is your name?" asked James.\n"', temperature=0.0)
         ep_d = generate_incontext_dialect_episode(42, heldout_words=True)
         pd = score_candidate_answers(pg.model, pg.params, [ep_d.prompt_text], VILLAGE_ROOMS, [ep_d.optimal_action])["predictions"][0]
