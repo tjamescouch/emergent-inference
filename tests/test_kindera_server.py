@@ -114,10 +114,12 @@ class TestKinderaServerFormatting(unittest.TestCase):
         self.assertEqual(snap_reset["update_count"], 0)
         self.assertEqual(snap_reset["delta_w_frobenius"], 0.0)
 
-        # Full-resolution CT-scanner weight catalog & float32 slice extraction
+        # Full-resolution CT-scanner weight + live forward-pass activation catalog & float32 slice extraction
         cat = eng.get_weights_catalog()
         self.assertTrue(cat["ok"])
-        self.assertEqual(cat["total_tensors"], len(params))
+        self.assertEqual(cat["parameter_tensors"], len(params))
+        self.assertEqual(cat["activation_tensors"], 2 + 3 * nl)  # act0.embed + nl*(attn,ffn,resid) + act.logits
+        self.assertEqual(cat["total_tensors"], len(params) + 2 + 3 * nl)
         self.assertEqual(cat["layers"], nl)
 
         # 1:1 full-resolution 2D matrix slice
@@ -155,6 +157,14 @@ class TestKinderaServerFormatting(unittest.TestCase):
         self.assertEqual(meta_sag["cols"], d_ff)
         arr_sag = np.frombuffer(raw_sag, dtype="<f4").reshape(nl, d_ff)
         np.testing.assert_allclose(arr_sag[0], params["ffn0.W2"][5, :], rtol=0, atol=0)
+
+        # Live forward-pass activation tensor Axial + Coronal MPR across layers
+        raw_act, meta_act = eng.get_weight_slice_bytes("act1.resid", stride=1)
+        self.assertTrue(meta_act["is_activation"])
+        self.assertEqual(meta_act["cols"], dm)
+        raw_act_cor, meta_act_cor = eng.get_weight_slice_bytes("act1.resid", plane="coronal", coord=3, stride=1)
+        self.assertEqual(meta_act_cor["rows"], nl)
+        self.assertEqual(meta_act_cor["cols"], meta_act["rows"])
 
 
 if __name__ == "__main__":
