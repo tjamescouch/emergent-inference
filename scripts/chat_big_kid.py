@@ -82,6 +82,12 @@ from emergent_inference.mental_stack_game import (  # noqa: E402
     STACK_RUNGS,
     build_mental_stack_battery,
 )
+from emergent_inference.courtroom_trial_game import (  # noqa: E402
+    EXHIBIT_CITATION_VOCAB_4,
+    TRIAL_RUNGS,
+    build_courtroom_trial_battery,
+    generate_live_courtroom_debate_case,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -284,6 +290,19 @@ class BigLilyPlayground:
         return raw_out.strip()
 
 
+def _normalize_chat_utterance(raw_line: str) -> str:
+    """Ensure bare chat replies ('Hello', 'ok', 'yes') end with quote-safe sentence punctuation in BPE."""
+    s = raw_line.strip()
+    if not s:
+        return s
+    low = s.lower()
+    if low in ("ok", "okay"):
+        return "Okay."
+    if s[0].islower():
+        s = s[0].upper() + s[1:]
+    if s[-1] not in ".!?":
+        s = s + "."
+    return s
 def run_repl(pg: BigLilyPlayground) -> None:
     rec = pg.manifest["upscale_receipt"]
     sp = pg.manifest["skill_preservation"]
@@ -329,6 +348,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /morph    Gamified 9-Rung Gender, Number & Part-of-Speech Tracker ('/morph all', '/morph gender|number|pos')")
     print("  /clue     Gamified 4-Rung Pocket Clue Hidden-Card & Public-Pass Deduction ('/clue', '/clue all')")
     print("  /stack    Gamified 4-Rung LIFO Mental Stack & Nested Subgoal Unwinding ('/stack', '/stack all')")
+    print("  /trial    Gamified 4-Rung Courtroom Persuasion & Trial ('/trial', '/trial all', '/trial live' Prosecutor vs Counsel!)")
     print("  /chess    Watch Animal 4 Whisper Chess (Brain whispers 3.0-bit clue < 5-bit move list -> Big-Lily Hand moves!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
@@ -675,6 +695,78 @@ def run_repl(pg: BigLilyPlayground) -> None:
                     f'{"WIN!" if picked_st == pr_st.gold_text else "MISS"}'
                 )
             continue
+        if line.startswith("/trial"):
+            parts_tr = line.split(maxsplit=1)
+            arg_tr = parts_tr[1].strip().lower() if len(parts_tr) == 2 else ""
+            tr_battery = build_courtroom_trial_battery(heldout=True, seeds_per_rung=4)
+            if arg_tr == "all":
+                print(
+                    f"  [Animal 19: {len(TRIAL_RUNGS)}-Rung Courtroom Persuasion & Trial Battery | "
+                    f"{len(tr_battery)} Unseen A15 Dockets (25.0% floor, 0% sophistry trap)]"
+                )
+                by_tr: Dict[str, List[bool]] = {}
+                for pr_tr in tr_battery:
+                    picked_tr, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, pr_tr.prompt_text, pr_tr.choices, max_seq=512
+                    )
+                    by_tr.setdefault(pr_tr.rung, []).append(picked_tr == pr_tr.gold_text)
+                tot_tr = sum(sum(v) for v in by_tr.values())
+                for r_tr in TRIAL_RUNGS:
+                    vals_tr = by_tr.get(r_tr, [])
+                    print(f"    {r_tr:<30}: {sum(vals_tr)}/{len(vals_tr)} ({100.0 * sum(vals_tr) / max(1, len(vals_tr)):5.1f}%)")
+                print(
+                    f"    OVERALL {len(TRIAL_RUNGS)}-RUNG COURTROOM TRIAL : {tot_tr}/{len(tr_battery)} "
+                    f"({100.0 * tot_tr / len(tr_battery):5.1f}% vs. 25.0% floor)"
+                )
+            elif arg_tr == "live":
+                case = generate_live_courtroom_debate_case(rng.randrange(1, 100_000), heldout=True)
+                print(f"  [Animal 19: LIVE COURTROOM PERSUASION TRIAL | {case.city} Tribunal | {case.judge_name}]")
+                print(f"    Accused Client       : {case.defendant.name} ({case.prosecutor_charge})")
+                print(f"    [Prosecutor Sam 23M] : \"{case.prosecutor_speech}\"")
+                print("    [Discovery Dossier]  :")
+                cand_args: List[str] = []
+                key_order = list(EXHIBIT_CITATION_VOCAB_4)
+                for k_ex in key_order:
+                    fact_ex = case.exhibit_table[k_ex]
+                    print(f"      - {k_ex}: {fact_ex}")
+                    cand_args.append(f"May it please {case.judge_name}, cite {k_ex}: {fact_ex}, so {case.defendant.name} must be acquitted.")
+                counsel_prompt = (
+                    f'"In the {case.city} courtroom before {case.judge_name}, the Prosecutor just argued: '
+                    f'\'{case.prosecutor_speech}\' Which closing exhibit persuasively proves {case.defendant.name} innocent?" asked James.\n'
+                    f'Lily said, "'
+                )
+                picked_arg, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, counsel_prompt, cand_args, max_seq=512
+                )
+                picked_key = key_order[cand_args.index(picked_arg)]
+                print(f"    [{pg.persona_title()} Counsel Selects] {picked_key} -> \"{picked_arg}\"")
+                sys.stdout.write(f"    [{pg.persona_title()} Closing Speech ] ")
+                sys.stdout.flush()
+                speech_p = (
+                    f'"We are in {case.city} court defending our friend {case.defendant.name}, because {case.exhibit_table[picked_key]}. '
+                    f'Tell {case.judge_name} kindly why {case.defendant.name} is innocent!" said James.\n"'
+                )
+                pg.stream_reply(speech_p, max_new_tokens=64, temperature=0.35, stop_on_quote=True)
+                won = picked_key == case.winning_exhibit_key
+                print(
+                    f"    [{case.judge_name} Verdict] {'ACQUITTED (Persuaded by verified alibi!)' if won else f'OVERRULED (Needed {case.winning_exhibit_key})'}"
+                )
+            else:
+                pool_tr = [p for p in tr_battery if arg_tr and arg_tr in p.rung] or list(tr_battery)
+                pr_tr = rng.choice(pool_tr)
+                picked_tr, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_tr.prompt_text, pr_tr.choices, max_seq=512
+                )
+                print(f"  [Animal 19: Courtroom Persuasion & Trial | Rung={pr_tr.rung} ({pr_tr.subkind}) | Unseen A15]")
+                for pln in pr_tr.prompt_text.splitlines()[:-1]:
+                    print("   ", pln)
+                print(f'    [{pg.persona_title()} argues/rules] "{picked_tr}"')
+                print(
+                    f'    [Sound Legal Ruling]   "{pr_tr.gold_text}"\n'
+                    f'    [Sophistry Trap]       "{pr_tr.sophistry_or_bias_trap}" -> '
+                    f'{"WIN!" if picked_tr == pr_tr.gold_text else "MISS"}'
+                )
+            continue
         if line == "/demo" and pg.sam_model is not None:
             ep = generate_grid_map_episode(rng.randrange(1_000_000, 9_000_000))
             s_dec = BpeSelKVCacheDecoder(pg.sam_params, max_seq=128, dtype=np.float32)
@@ -688,15 +780,19 @@ def run_repl(pg: BigLilyPlayground) -> None:
 
         # Turn 1 (`not history`): bare opening `"` so zero persona name ("Lily") ever leaks into the prompt!
         # Turn 2+ (`history` non-empty): pre-quote `Lily said, "` in native BPE tokens (`stop_on_quote=True`),
-        # locking Turn 2+ to first-person Lily immediately without unseen `Me:` colon-token artifacts!
-        verb = "asked" if line.endswith("?") else "said"
+        # keeping Turn 0 history in post-quote `"..." said Lily.` to match `format_episode_play_style` 1-to-1!
+        norm_line = _normalize_chat_utterance(line)
+        verb = "asked" if norm_line.endswith("?") else "said"
         lead_cue = '"' if not history else 'Lily said, "'
-        cur = f'"{line}" {verb} James.\n{lead_cue}'
+        cur = f'"{norm_line}" {verb} James.\n{lead_cue}'
         budget = pg.spec.L - 84
         used = len(pg.tokenizer.encode(cur))
         kept: List[str] = []
-        for pu, pv, pk in reversed(history):
-            seg = f'"{pu}" {pv} James.\nLily said, "{pk}"\n'
+        n_hist = len(history)
+        for rev_i, (pu, pv, pk) in enumerate(reversed(history)):
+            orig_idx = n_hist - 1 - rev_i
+            lily_turn = f'"{pk}" said Lily.\n' if orig_idx == 0 else f'Lily said, "{pk}"\n'
+            seg = f'"{pu}" {pv} James.\n{lily_turn}'
             sl = len(pg.tokenizer.encode(seg))
             if used + sl > budget:
                 break
@@ -718,14 +814,14 @@ def run_repl(pg: BigLilyPlayground) -> None:
             pg.params = old_p
             chosen_rep = rep_m if pg.active_campus == "mac" else rep_c
             if chosen_rep:
-                history.append((line, verb, chosen_rep))
+                history.append((norm_line, verb, chosen_rep))
         else:
             tag_out = f"Mac-High L={pg.spec.L}" if pg.active_campus == "mac" else f"CUDA-Uni L={pg.spec.L}"
             sys.stdout.write(f"{pg.persona_title()} [{tag_out}] > ")
             sys.stdout.flush()
             rep = pg.stream_reply(full_p, stop_on_quote=True)
             if rep:
-                history.append((line, verb, rep))
+                history.append((norm_line, verb, rep))
 
 
 def main() -> int:
