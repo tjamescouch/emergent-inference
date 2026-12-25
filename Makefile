@@ -1,10 +1,10 @@
 PYTHON ?= python3
-PYTHONPATH := src
+PYTHONPATH := .
 MPLCONFIGDIR ?= /tmp/emergent-inference-mpl
 ARGS ?=
 SEL_ARGS ?=
 
-.PHONY: reproduce sel-reproduce env check-env test phase1 throughput pilot phase2 phase3 phase4 sel-compile sel-throughput clean
+.PHONY: reproduce sel-reproduce menagerie ablate env check-env test phase1 throughput pilot phase2 phase3 phase4 sel-compile sel-throughput clean
 
 ## Single entry point to reproduce the locked Stream 1 (PyTorch) experiment end-to-end.
 reproduce: check-env phase1 phase3 phase4
@@ -66,3 +66,7 @@ sel-reproduce: check-env phase1
 ## Menagerie signalling games & ablations (Games 1-3, Hint Ladder, RISC A1-A16 via sel2metal).
 menagerie:
 	MPLCONFIGDIR=$(MPLCONFIGDIR) PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m emergent_inference.cli menagerie $(SEL_ARGS)
+
+## Formalized AST ablations over pure Selection Calculus models in src/models/*.sel.
+ablate:
+	MPLCONFIGDIR=$(MPLCONFIGDIR) PYTHONPATH=$(PYTHONPATH) $(PYTHON) scripts/ablate_sel.py $(SEL_ARGS)

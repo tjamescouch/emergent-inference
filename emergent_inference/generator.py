@@ -46,7 +46,7 @@ def load_gpt2_token_counter(local_tokenizer_dir: Optional[Path] = None) -> Token
     candidates = []
     if local_tokenizer_dir is not None:
         candidates.append(local_tokenizer_dir)
-    repo_cache = Path(__file__).resolve().parents[2] / ".hf_cache" / "gpt2_tokenizer"
+    repo_cache = Path(__file__).resolve().parents[1] / ".hf_cache" / "gpt2_tokenizer"
     candidates.append(repo_cache)
 
     for path in candidates:

@@ -74,15 +74,15 @@ Per Section 7 (*"Give the script a larger pool than needed and let A5 prune it"*
 | **7** | Biased adviser | `Agent0` payoff offset by bias $b$ (Crawford & Sobel 1982) | Closed-form quadratic/step | Equilibrium vocabulary coarsening as $b$ grows | Design |
 | **8** | Bargaining | Private valuations on both sides | Programmatic surplus | Commit, refuse, offer | Named only |
 
-For **Games 2 and 3**, [`models/menagerie_encoder.sel`](../models/menagerie_encoder.sel) expresses the joint encoder-decoder channel optimization directly in Selection Calculus (`sel2metal`), computing the information-theoretic payoff ceiling at each discrete capacity $M = |V|^k$ (or arbitrary codebook size $M \in \{1, 2, 4, 8, 16, 32\}$) to measure how close plain-English words in `SHARED_VOCAB_32` get.
+For **Games 2 and 3**, [`src/models/menagerie_encoder.sel`](../src/models/menagerie_encoder.sel) expresses the joint encoder-decoder channel optimization directly in Selection Calculus (`sel2metal`), computing the information-theoretic payoff ceiling at each discrete capacity $M = |V|^k$ (or arbitrary codebook size $M \in \{1, 2, 4, 8, 16, 32\}$) to measure how close plain-English words in `SHARED_VOCAB_32` get.
 
 ---
 
 ## 5. Modifiers & Locked Protocol Choices (Section 9 Decisions)
 
 1. **Base models (`bigbabytalk` from-scratch checkpoints via `sel2metal` Metal):**
-   - **`A2_80M_bpe` (`84,288,768` weights, TinyStories BPE, `models/emergent_game_bpe.sel`):** Native `bpe.sel` architecture (`LayerNorm + ReLU + posenc`), gated first on a **Level-0 hint check** before multi-level ladder runs.
-   - **`chat_r2_08_simplewiki_max` (`70,036,224` weights, SimpleWiki + OASST2 BPE, `models/emergent_game.sel`):** `r2_08` architecture (`RMSNorm + SwiGLU + analytic ALiBi` lifted to $L = 384$).
+   - **`A2_80M_bpe` (`84,288,768` weights, TinyStories BPE, `src/models/emergent_game_bpe.sel`):** Native `bpe.sel` architecture (`LayerNorm + ReLU + posenc`), gated first on a **Level-0 hint check** before multi-level ladder runs.
+   - **`chat_r2_08_simplewiki_max` (`70,036,224` weights, SimpleWiki + OASST2 BPE, `src/models/emergent_game.sel`):** `r2_08` architecture (`RMSNorm + SwiGLU + analytic ALiBi` lifted to $L = 384$).
 2. **Hint Ladder (`Levels 0..4`):**
    - **Level 0 (Exact action):** Game oracle emits exact winning action cue (`pick yes` / `take yes` or `no`); listener supplies nothing. Used strictly as format/channel check and initial anchor; promotion requires **hints-off accuracy** (`Level 4`) logged at every level.
    - **Level 1 (Kind of action + negative guard):** Game oracle emits explicit route + guard (`check one stop two` / `check two stop one`); listener must still verify its own half's rules.
@@ -109,7 +109,7 @@ Every run logs: **`gap_closed`**, **`solo_accuracy`** (each agent / full view), 
 | **A4** | Budget sweep | Vary $k \in \{0, 1, 2, 3\}$ words (vs. `SEL` encoder ceiling) | Payoff per bit |
 | **A5** | Word deletion | Delete $w \in V$ one at a time, measure $\Delta\text{payoff}$ across games | Whether $w$ earns its place in RISC |
 | **A6** | Fresh partner | Pair Stage-3 `Agent0` (seed $s$) with Stage-1 `Agent1` (seed $s' \ne s$) | Private code / co-adaptation drift |
-| **A7** | Anchor off | Stage-3 RL with $\beta_{\text{KL}} = 0$ | Whether KL anchor prevents drift |
+| **A7** | Anchor off | AST `drop_term` via [`sel_mutator.py`](../sel_mutator.py) (`A7_anchor_off`, removing `BETA * kl_tok` from `game_obj`) | Whether KL anchor prevents drift |
 | **A8** | Game off, hints kept | Same `Levels 0..2` hints on single half, no partner speaker at test | Whether two-agent game adds beyond hint tokens |
 | **A9** | Supervised twin | Full premises + solver label (`A9-direct`) or trace (`A9-trace`), no game | Whether game + ladder beats ordinary supervision |
 | **A10** | Ladder off | Start directly at Level 4 (cold-start game RL) | Whether the hint ladder is needed to lift off $\ln(2)$ |

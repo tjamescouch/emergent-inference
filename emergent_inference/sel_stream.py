@@ -38,8 +38,8 @@ from emergent_inference.prompts import (
     role_label,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SEL_MODEL_PATH = REPO_ROOT / "models" / "emergent_game.sel"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SEL_MODEL_PATH = REPO_ROOT / "src" / "models" / "emergent_game.sel"
 
 RewardMode = Literal["shared_binary", "split_ce_prob"]
 
@@ -611,6 +611,7 @@ class Sel2MetalEmergentRunner:
         alpha_sft: float = 1.0,
         seed: int = 0,
         sel2metal_bin: Optional[Path] = None,
+        sel_source: Optional[str] = None,
     ) -> None:
         self.exe = find_sel2metal_binary(sel2metal_bin)
         self.spec = spec
@@ -619,6 +620,7 @@ class Sel2MetalEmergentRunner:
         self.beta = float(beta)
         self.alpha_sft = float(alpha_sft)
         self.seed = int(seed)
+        self.sel_source = sel_source
         self.shapes = spec.param_shapes()
         st_dt = np.float32 if backend == "metal-f32" else np.float64
         self.state_dtype = st_dt
@@ -663,12 +665,16 @@ class Sel2MetalEmergentRunner:
         with tempfile.TemporaryDirectory() as td:
             in_npz = Path(td) / "in.npz"
             out_npz = Path(td) / "out.npz"
+            sel_path = SEL_MODEL_PATH
+            if self.sel_source is not None:
+                sel_path = Path(td) / "mutant.sel"
+                sel_path.write_text(self.sel_source + "\n", encoding="utf-8")
             np.savez(in_npz, **payload)
             proc = subprocess.run(
                 [
                     str(self.exe),
                     "run",
-                    str(SEL_MODEL_PATH),
+                    str(sel_path),
                     "fit",
                     "game_obj",
                     "tok_loss",

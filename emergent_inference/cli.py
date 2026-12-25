@@ -18,7 +18,7 @@ from emergent_inference.shortcuts import (
     run_shortcut_battery,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 EVAL_DIR = REPO_ROOT / "data" / "eval"
 EXTERNAL_CACHE_PATH = REPO_ROOT / "data" / "external_cache" / "proofwriter_attnoneg_cwa.jsonl"
 LOCK_PATH = REPO_ROOT / "configs" / "lock.json"
@@ -279,6 +279,18 @@ def build_parser() -> argparse.ArgumentParser:
     pmen.add_argument("--out-dir", default=str(REPO_ROOT / "runs" / "menagerie"))
     pmen.add_argument("--results-md", default=str(REPO_ROOT / "docs" / "RESULTS_MENAGERIE.md"))
 
+    pabl = sub.add_parser(
+        "ablate-sel",
+        help="Formalized SelMutator AST ablations (sites, energy ladders, named knockouts) on src/models/*.sel.",
+    )
+    pabl.add_argument("file", nargs="?", default=str(REPO_ROOT / "src" / "models" / "emergent_game.sel"))
+    pabl.add_argument("--energy", type=float, default=None)
+    pabl.add_argument("--ladder", default=None)
+    pabl.add_argument("--named", default=None)
+    pabl.add_argument("--seed", type=int, default=0)
+    pabl.add_argument("--diff", action="store_true")
+    pabl.add_argument("-o", "--out", default=None)
+
     return parser
 
 
@@ -402,6 +414,22 @@ def main(argv: list[str] | None = None) -> int:
             write_menagerie_results_markdown(Path(args.results_md), step1_rep, game1_rep)
             print(f"[menagerie] Wrote summary report to {args.results_md}", flush=True)
         return 0
+
+    if args.command == "ablate-sel":
+        import subprocess as _sp
+
+        cmd_a = [sys.executable, str(REPO_ROOT / "scripts" / "ablate_sel.py"), args.file, "--seed", str(args.seed)]
+        if args.energy is not None:
+            cmd_a.extend(["--energy", str(args.energy)])
+        if args.ladder is not None:
+            cmd_a.extend(["--ladder", str(args.ladder)])
+        if args.named is not None:
+            cmd_a.extend(["--named", str(args.named)])
+        if args.diff:
+            cmd_a.append("--diff")
+        if args.out:
+            cmd_a.extend(["-o", str(args.out)])
+        return _sp.run(cmd_a).returncode
 
     from emergent_inference.evaluation import write_phase3_lock
     from emergent_inference.phases import (

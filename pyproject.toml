@@ -37,9 +37,13 @@ Homepage = "https://github.com/tjamescouch/emergent-inference"
 [project.scripts]
 emergent-inference = "emergent_inference.cli:main"
 
+[tool.setuptools]
+py-modules = ["sel_mutator"]
+
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
+include = ["emergent_inference*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["."]

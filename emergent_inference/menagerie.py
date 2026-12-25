@@ -32,9 +32,9 @@ from emergent_inference.sel_stream import (
     token_nll_r2_08_numpy,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-MENAGERIE_ENCODER_SEL = REPO_ROOT / "models" / "menagerie_encoder.sel"
-EMERGENT_GAME_BPE_SEL = REPO_ROOT / "models" / "emergent_game_bpe.sel"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MENAGERIE_ENCODER_SEL = REPO_ROOT / "src" / "models" / "menagerie_encoder.sel"
+EMERGENT_GAME_BPE_SEL = REPO_ROOT / "src" / "models" / "emergent_game_bpe.sel"
 
 GameId = Literal["logic_split", "grid_map", "referential_objects"]
 
@@ -1078,6 +1078,7 @@ class Sel2MetalBpeRunner:
         alpha_sft: float = 1.0,
         seed: int = 0,
         sel2metal_bin: Optional[Path] = None,
+        sel_source: Optional[str] = None,
     ) -> None:
         self.exe = find_sel2metal_binary(sel2metal_bin)
         self.spec = spec
@@ -1086,6 +1087,7 @@ class Sel2MetalBpeRunner:
         self.beta = float(beta)
         self.alpha_sft = float(alpha_sft)
         self.seed = int(seed)
+        self.sel_source = sel_source
         self.shapes = spec.param_shapes()
         st_dt = np.float32 if self.backend == "metal-f32" else np.float64
         self.state_dtype = st_dt
@@ -1135,12 +1137,16 @@ class Sel2MetalBpeRunner:
         with tempfile.TemporaryDirectory() as td:
             in_npz = Path(td) / "in.npz"
             out_npz = Path(td) / "out.npz"
+            sel_path = EMERGENT_GAME_BPE_SEL
+            if self.sel_source is not None:
+                sel_path = Path(td) / "mutant_bpe.sel"
+                sel_path.write_text(self.sel_source + "\n", encoding="utf-8")
             np.savez(in_npz, **payload)
             proc = subprocess.run(
                 [
                     str(self.exe),
                     "run",
-                    str(EMERGENT_GAME_BPE_SEL),
+                    str(sel_path),
                     "fit",
                     "game_obj",
                     "tok_loss",
