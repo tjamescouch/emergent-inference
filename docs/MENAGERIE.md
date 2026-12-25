@@ -4,7 +4,7 @@
 
 A reformulation of the whisper chess, "RISC for agents", hint ladder, and emergent-inference threads as one family of signalling games with a shared set of knockouts and readouts. This document extends [docs/PLAN.md](PLAN.md) while preserving Generator v2 and all locked evaluation set SHA-256 hashes in [data/eval/manifest.json](../data/eval/manifest.json).
 
-> **Preliminary empirical readout (2026-12-24):** See [**docs/PRELIMINARY_MENAGERIE.md**](PRELIMINARY_MENAGERIE.md) for the narrative synthesis connecting progressive channel compression to order-unraveling and Theory of Mind, along with the completed `SEL` discrete-channel ceilings, Step 1 zero-training ablations on Animals 2 & 3 (`84M` TinyStories reaching `60.0%` / `49.4%` gap closed on `referential_objects`), and the live Animal 1 Level-0 gate (`52.0% -> 100.0%`) on Apple Silicon Metal.
+> **Empirical readout (2026-12-24):** See [**docs/PRELIMINARY_MENAGERIE.md**](PRELIMINARY_MENAGERIE.md), [**docs/RESULTS_MENAGERIE.md**](RESULTS_MENAGERIE.md), and [**docs/MENAGERIE_PUSH.md**](MENAGERIE_PUSH.md) for the narrative synthesis connecting progressive channel compression to order-unraveling and Theory of Mind, the pure-SEL Crawford & Sobel (1982) cheap-talk staircase ([`src/models/menagerie_cheap_talk.sel`](../src/models/menagerie_cheap_talk.sel)), `Animal 6` (*Honest Brain, Traitor Brain*) across unseen speaker names, multi-step protocol scaling on `Animal 2` (`2.9M -> 84.3M`), and the untruncated `Animal 1` diagnostic on Apple Silicon Metal.
 
 ---
 
@@ -70,19 +70,20 @@ Per Section 7 (*"Give the script a larger pool than needed and let A5 prune it"*
 | **3** | **Target among similar objects** | `Agent0` sees target prototype & contrast set $H$ ($>6$ bits); `Agent1` sees 4 candidates in private shuffled slots (`one`..`four`) and picks match | Exact target match | Composing discriminating attributes (`big`, `dark`, `near`, `left`) | **Implemented + `SEL` encoder ceiling** |
 | **4** | Whisper chess | Brain sees Stockfish line, hand moves | Stockfish centipawn loss | Advice under $<5$-bit move-index threshold | Design / demonstration |
 | **5** | Team whisper chess | Two brain-and-hand teams, four models | Stockfish | Competing vocabularies; dialects | Design |
-| **6** | Honest brain, traitor brain | One hand, two opposite-goal advisers | Solver / Stockfish | Checking claims, asking why | Design |
-| **7** | Biased adviser | `Agent0` payoff offset by bias $b$ (Crawford & Sobel 1982) | Closed-form quadratic/step | Equilibrium vocabulary coarsening as $b$ grows | Design |
-| **8** | Bargaining | Private valuations on both sides | Programmatic surplus | Commit, refuse, offer | Named only |
+| **6** | **Honest brain, traitor brain** | One hand, two opposite-goal advisers (`50/50` order, symmetric BoW-invariant whispers + local light check) | Exact BFS solver | Checking claims, binding speaker identity, zero-shot unseen names (`A15`) | **Implemented & trained (`sel2metal`)** |
+| **7** | **Biased adviser** | `Agent0` payoff offset by bias $b$ (Crawford & Sobel 1982) | Closed-form quadratic | Equilibrium vocabulary coarsening (`12 -> 5 -> 4 -> 3 -> 2 -> 1`) as $b$ grows (`A14`) | **Implemented (`menagerie_cheap_talk.sel` + neural `A14`)** |
+| **8** | **Self-name & pronouns** | Two unified persistent kids (`Lily` & `Sam`, zero ID prompt) whisper `my/your/he/she` counts across local transfers | Exact count & *de se* `I/you` solver | Weight-baked self-identity (`100%`) & indexical pronoun binding (`51.7%`, `45.8%` unseen names) | **Implemented & trained ([`docs/TWIN_KIDS.md`](TWIN_KIDS.md))** |
+| **9** | **Split-basket arithmetic** | `Agent0` does Step-1 mental `+/-` (`85%`) & whispers `"my x"`; `Agent1` combines with private `y` (`sum`, `diff`, `compare`) | Exact arithmetic solver + `5x5` Latin `A15` holdout | Compositional comparison (`78.3%` OOD) vs. single-token sum table lookup (`69.2%` seen / `±1` OOD) | **Implemented & trained ([`docs/TWIN_KIDS.md`](TWIN_KIDS.md))** |
 
-For **Games 2 and 3**, [`models/menagerie_encoder.sel`](../models/menagerie_encoder.sel) expresses the joint encoder-decoder channel optimization directly in Selection Calculus (`sel2metal`), computing the information-theoretic payoff ceiling at each discrete capacity $M = |V|^k$ (or arbitrary codebook size $M \in \{1, 2, 4, 8, 16, 32\}$) to measure how close plain-English words in `SHARED_VOCAB_32` get.
+For **Games 2 and 3**, [`src/models/menagerie_encoder.sel`](../src/models/menagerie_encoder.sel) expresses the joint encoder-decoder channel optimization directly in Selection Calculus (`sel2metal`), computing the information-theoretic payoff ceiling at each discrete capacity $M = |V|^k$ (or arbitrary codebook size $M \in \{1, 2, 4, 8, 16, 32\}$) to measure how close plain-English words in `SHARED_VOCAB_32` get.
 
 ---
 
 ## 5. Modifiers & Locked Protocol Choices (Section 9 Decisions)
 
 1. **Base models (`bigbabytalk` from-scratch checkpoints via `sel2metal` Metal):**
-   - **`A2_80M_bpe` (`84,288,768` weights, TinyStories BPE, `models/emergent_game_bpe.sel`):** Native `bpe.sel` architecture (`LayerNorm + ReLU + posenc`), gated first on a **Level-0 hint check** before multi-level ladder runs.
-   - **`chat_r2_08_simplewiki_max` (`70,036,224` weights, SimpleWiki + OASST2 BPE, `models/emergent_game.sel`):** `r2_08` architecture (`RMSNorm + SwiGLU + analytic ALiBi` lifted to $L = 384$).
+   - **`A2_80M_bpe` (`84,288,768` weights, TinyStories BPE, `src/models/emergent_game_bpe.sel`):** Native `bpe.sel` architecture (`LayerNorm + ReLU + posenc`), gated first on a **Level-0 hint check** before multi-level ladder runs.
+   - **`chat_r2_08_simplewiki_max` (`70,036,224` weights, SimpleWiki + OASST2 BPE, `src/models/emergent_game.sel`):** `r2_08` architecture (`RMSNorm + SwiGLU + analytic ALiBi` lifted to $L = 384$).
 2. **Hint Ladder (`Levels 0..4`):**
    - **Level 0 (Exact action):** Game oracle emits exact winning action cue (`pick yes` / `take yes` or `no`); listener supplies nothing. Used strictly as format/channel check and initial anchor; promotion requires **hints-off accuracy** (`Level 4`) logged at every level.
    - **Level 1 (Kind of action + negative guard):** Game oracle emits explicit route + guard (`check one stop two` / `check two stop one`); listener must still verify its own half's rules.
@@ -109,7 +110,7 @@ Every run logs: **`gap_closed`**, **`solo_accuracy`** (each agent / full view), 
 | **A4** | Budget sweep | Vary $k \in \{0, 1, 2, 3\}$ words (vs. `SEL` encoder ceiling) | Payoff per bit |
 | **A5** | Word deletion | Delete $w \in V$ one at a time, measure $\Delta\text{payoff}$ across games | Whether $w$ earns its place in RISC |
 | **A6** | Fresh partner | Pair Stage-3 `Agent0` (seed $s$) with Stage-1 `Agent1` (seed $s' \ne s$) | Private code / co-adaptation drift |
-| **A7** | Anchor off | Stage-3 RL with $\beta_{\text{KL}} = 0$ | Whether KL anchor prevents drift |
+| **A7** | Anchor off | AST `drop_term` via [`sel_mutator.py`](../sel_mutator.py) (`A7_anchor_off`, removing `BETA * kl_tok` from `game_obj`) | Whether KL anchor prevents drift |
 | **A8** | Game off, hints kept | Same `Levels 0..2` hints on single half, no partner speaker at test | Whether two-agent game adds beyond hint tokens |
 | **A9** | Supervised twin | Full premises + solver label (`A9-direct`) or trace (`A9-trace`), no game | Whether game + ladder beats ordinary supervision |
 | **A10** | Ladder off | Start directly at Level 4 (cold-start game RL) | Whether the hint ladder is needed to lift off $\ln(2)$ |

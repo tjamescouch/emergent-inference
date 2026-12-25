@@ -89,7 +89,7 @@ class TrainRunSummary:
 
 
 def current_git_commit(repo_root: Optional[Path] = None) -> str:
-    cwd = repo_root or Path(__file__).resolve().parents[2]
+    cwd = repo_root or Path(__file__).resolve().parents[1]
     try:
         out = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=str(cwd), stderr=subprocess.DEVNULL

@@ -156,7 +156,7 @@ class PolicyWithBaseline(nn.Module):
 
 
 def load_tokenizer(model_id_or_path: str) -> PreTrainedTokenizerBase:
-    repo_tok_cache = Path(__file__).resolve().parents[2] / ".hf_cache" / "gpt2_tokenizer"
+    repo_tok_cache = Path(__file__).resolve().parents[1] / ".hf_cache" / "gpt2_tokenizer"
     source = (
         str(repo_tok_cache)
         if model_id_or_path == "openai-community/gpt2" and repo_tok_cache.exists()

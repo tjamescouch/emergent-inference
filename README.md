@@ -2,7 +2,7 @@
 
 Can a small pretrained language model (~100M parameters) that already knows English acquire **transferable deductive inference** by playing a cooperative split-premise communication game under reinforcement learning, with no labelled reasoning traces?
 
-This repository implements the pre-registered experimental protocol in [docs/PLAN.md](docs/PLAN.md), the multi-game Hint-Ladder & RISC signalling extension in [docs/MENAGERIE.md](docs/MENAGERIE.md) (with preliminary narrative findings in [docs/PRELIMINARY_MENAGERIE.md](docs/PRELIMINARY_MENAGERIE.md)), and the related-work synthesis in [docs/RELATED.md](docs/RELATED.md).
+This repository implements the pre-registered experimental protocol in [docs/PLAN.md](docs/PLAN.md), the multi-game Hint-Ladder & RISC signalling extension in [docs/MENAGERIE.md](docs/MENAGERIE.md) (with narrative findings in [docs/PRELIMINARY_MENAGERIE.md](docs/PRELIMINARY_MENAGERIE.md), [docs/RESULTS_MENAGERIE.md](docs/RESULTS_MENAGERIE.md), the extended cheap-talk, Theory-of-Mind, and scaling study in [docs/MENAGERIE_PUSH.md](docs/MENAGERIE_PUSH.md), and the unified persistent Twin-Kid self-identity, pronoun, and split-math study in [docs/TWIN_KIDS.md](docs/TWIN_KIDS.md)), and the related-work synthesis in [docs/RELATED.md](docs/RELATED.md).
 
 ## Experimental Overview
 
@@ -52,7 +52,7 @@ make pilot ARGS="--reward-mode split_ce_prob --budgets 1200,12000,120000"
 make phase2 ARGS="--reward-mode split_ce_prob --episodes 12000"
 
 # Step C: Commit pre-registration lock (configs/lock.json) with chosen KL & criteria
-PYTHONPATH=src python3 -m emergent_inference.cli lock \
+python3 -m emergent_inference.cli lock \
   --kl-coef 0.05 \
   --episodes 12000 \
   --reward-mode split_ce_prob \
@@ -65,13 +65,16 @@ make reproduce
 
 *(Pass `--reward-mode shared_binary` instead of `split_ce_prob`, or `--depths 2,3`, depending on pre-lock sign-off.)*
 
-### 2. Stream 2 — Selection Calculus (`models/emergent_game.sel` via `sel2metal` / `bigbabytalk` `r2_08`)
+### 2. Stream 2 & Pure-SEL Models (`src/models/*.sel` via `sel2metal` & `sel_mutator.py`)
 
-Stream 2 compiles the one-page Selection Calculus program [`models/emergent_game.sel`](models/emergent_game.sel) (`ALiBi + RMSNorm + SwiGLU`, analytic ALiBi at $L = 384$) directly to Apple Silicon Metal via `sel2metal`:
+Following the pure-SEL project convention, **`src/` contains only `.sel` programs** ([`src/models/emergent_game.sel`](src/models/emergent_game.sel), [`src/models/emergent_game_bpe.sel`](src/models/emergent_game_bpe.sel), [`src/models/menagerie_encoder.sel`](src/models/menagerie_encoder.sel), and [`src/models/menagerie_cheap_talk.sel`](src/models/menagerie_cheap_talk.sel)), while supporting Python modules live cleanly under [`emergent_inference/`](emergent_inference/), [`sel_mutator.py`](sel_mutator.py), and [`scripts/`](scripts/). Structural AST-level `.sel` ablations (`drop_term`, `drop_stage`, `unrepeat`, `bypass`, `drop_constraint`, `perturb`, `singles`, `ladder`, and named Menagerie knockouts such as `A7_anchor_off`, `A1_no_msg_pg`, `A9_pure_sft`, `cheap_talk_no_anchor`) are formalized and validated in [`sel_mutator.py`](sel_mutator.py) and [`scripts/ablate_sel.py`](scripts/ablate_sel.py):
 
 ```bash
-# Compile models/emergent_game.sel to standalone Apple Silicon .metal shader (f32 or df64)
+# Compile src/models/emergent_game.sel to standalone Apple Silicon .metal shader (f32 or df64)
 make sel-compile SEL_ARGS="--preset max_70m --precision f32"
+
+# Enumerate or emit AST-mutated .sel ablations (e.g. A7_anchor_off, singles, ladder)
+make ablate ABLATE_ARGS="--model emergent_game_bpe --named A7_anchor_off --diff --validate"
 
 # Measure game-RL step throughput on Metal (or --backend cpu)
 make sel-throughput SEL_ARGS="--preset max_70m --backend metal-f32 --steps 20"

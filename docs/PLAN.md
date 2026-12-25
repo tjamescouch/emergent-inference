@@ -26,7 +26,7 @@ To separate the scientific mechanism from our own toolchain while respecting wal
 | Stream | Base model & stack | Purpose | Status & gate |
 | :--- | :--- | :--- | :--- |
 | **Stream 1: Pretrained reference** *(this repo)* | `openai-community/gpt2` (124M, WebText pretrained) in standard PyTorch (`make reproduce`) | Unconfounded test of the emergent-inference game mechanism on a standard community baseline | **Runs first** (Phases 2–4); published in full whether positive or null |
-| **Stream 2: From-scratch `sel`** *(this repo)* | From-scratch `bigbabytalk` `r2_08` (`ALiBi + RMSNorm + SwiGLU`, $\ge 70\text{M}$ params, analytic ALiBi compiled at $L \ge 384$) via [`models/emergent_game.sel`](../models/emergent_game.sel) on `sel2metal` (`make sel-reproduce`) | End-to-end test of emergent inference in a model trained 100% from scratch in Selection Calculus with zero external weights | **Gated on Stream 1** (see rule below; code & `< 1e-11` `sel2metal` CPU referee implemented and tested) |
+| **Stream 2: From-scratch `sel`** *(this repo)* | From-scratch `bigbabytalk` `r2_08` (`ALiBi + RMSNorm + SwiGLU`, $\ge 70\text{M}$ params, analytic ALiBi compiled at $L \ge 384$) via [`src/models/emergent_game.sel`](../src/models/emergent_game.sel) on `sel2metal` (`make sel-reproduce`) | End-to-end test of emergent inference in a model trained 100% from scratch in Selection Calculus with zero external weights | **Gated on Stream 1** (see rule below; code & `< 1e-11` `sel2metal` CPU referee implemented and tested) |
 
 ### Pre-registered gating decision rule (Stream 1 $\rightarrow$ Stream 2)
 

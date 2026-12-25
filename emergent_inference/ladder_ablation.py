@@ -30,6 +30,7 @@ from emergent_inference.menagerie import (
     gap_closed,
     wrap_split_logic_episode,
 )
+from emergent_inference.sel_ablation import build_named_sel_ablation
 from emergent_inference.sel_stream import (
     ByteBPETokenizer,
     R208KVCacheDecoder,
@@ -51,6 +52,7 @@ def _make_runner(
     beta: float = 0.05,
     alpha_sft: float = 1.0,
     seed: int = 0,
+    sel_source: Optional[str] = None,
 ):
     if model.arch == "bpe_sel":
         assert isinstance(model.spec, SelBpeSpec)
@@ -61,6 +63,7 @@ def _make_runner(
             beta=beta,
             alpha_sft=alpha_sft,
             seed=seed,
+            sel_source=sel_source,
         )
     assert isinstance(model.spec, SelR208Spec)
     return Sel2MetalEmergentRunner(
@@ -70,6 +73,7 @@ def _make_runner(
         beta=beta,
         alpha_sft=alpha_sft,
         seed=seed,
+        sel_source=sel_source,
     )
 
 
@@ -547,6 +551,10 @@ def train_stage3_speaker_rl(
     l_dec = _make_decoder_for_params(model, stage1_listener_params, dtype=np.float32)
 
     scale = float(L) / float(max(1, k_words))
+    # When kl_coef <= 0 (Ablation A7 Anchor Off), rewrite the .sel AST directly via SelMutator
+    # to excise `BETA * kl_tok(...)` from `fit` and `game_obj`!
+    base_sel_name = "emergent_game_bpe.sel" if model.arch == "bpe_sel" else "emergent_game.sel"
+    a7_mutant = build_named_sel_ablation(base_sel_name, "A7_anchor_off") if kl_coef <= 0.0 else None
     runner = _make_runner(
         model,
         stage2_speaker_params,
@@ -554,6 +562,7 @@ def train_stage3_speaker_rl(
         beta=kl_coef * scale,
         alpha_sft=1.0,
         seed=seed + 300,
+        sel_source=a7_mutant.source if a7_mutant is not None else None,
     )
     rng = np.random.default_rng(seed + 303)
     baseline = 0.5
@@ -632,6 +641,7 @@ def train_stage3_speaker_rl(
     return runner.params, {
         "stage": "stage3_speaker_rl",
         "kl_coef": kl_coef,
+        "sel_mutant_id": a7_mutant.id if a7_mutant is not None else "canonical",
         "steps": num_steps,
         "episodes": len(train_episodes),
         "tail_mean_reward": float(np.mean(train_rewards[-min(5, len(train_rewards)) :])) if train_rewards else 0.0,
@@ -1019,7 +1029,7 @@ def write_menagerie_results_markdown(
             f"full-information ceiling, hidden-state entropy was `{ag['hidden_entropy_bits']:.1f}` bits, "
             f"lobotomizing the listener's local state (`A12`) capped accuracy at `{ag['lobotomized_ceiling_payoff']*100:.1f}%`, "
             f"and bag-of-words logistic regression on the listener's view scored `{ag['bow_listener_accuracy']*100:.1f}%`. "
-            f"Solving `models/menagerie_encoder.sel` via `sel2metal` traced an information-theoretic ceiling of "
+            f"Solving `src/models/menagerie_encoder.sel` via `sel2metal` traced an information-theoretic ceiling of "
             f"`{sc['1']['hard_deterministic_payoff']*100:.1f}%` at 0 bits ($M=1$), "
             f"`{sc['2']['hard_deterministic_payoff']*100:.1f}%` at 1 bit ($M=2$), "
             f"`{sc['4']['hard_deterministic_payoff']*100:.1f}%` at 2 bits ($M=4$), and "
