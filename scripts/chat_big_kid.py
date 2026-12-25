@@ -70,6 +70,10 @@ from emergent_inference.theory_of_mind_game import (  # noqa: E402
     TOM_ROLES,
     build_seven_rung_tom_battery,
 )
+from emergent_inference.morphosyntax_games import (  # noqa: E402
+    MORPH_RUNGS,
+    build_morphosyntax_battery,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -313,7 +317,8 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /dialect  Watch Big-Lily learn a fresh 4-word village dialect live in-context (Rounds 1..5)")
     print("  /fog      Watch Big-Lily catch an unseen liar in thick fog by remembering Rounds 1..3!")
     print("  /coop     Watch 2-player 3-turn Cooperative Blueprint & Scout Relay (Sam <-> Big-Lily, A15 unseen!)")
-    print("  /tom      Gamified 7-Rung Theory of Mind (who are you / who am I / he / it / thinking / I notice you; '/tom all')")
+    print("  /tom      Gamified 11-Rung Theory of Mind (who are you / who am I / he / it / thinking / I notice you; '/tom all')")
+    print("  /morph    Gamified 9-Rung Gender, Number & Part-of-Speech Tracker ('/morph all', '/morph gender|number|pos')")
     print("  /chess    Watch Animal 4 Whisper Chess (Brain whispers 3.0-bit clue < 5-bit move list -> Big-Lily Hand moves!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
@@ -533,6 +538,56 @@ def run_repl(pg: BigLilyPlayground) -> None:
                     print("   ", pln)
                 print(f'    [Big-Lily picks] "{picked_t}"')
                 print(f'    [Oracle ToM]     "{pr_t.gold_text}" -> {"WIN!" if picked_t == pr_t.gold_text else "MISS"}')
+            continue
+        if line.startswith("/morph"):
+            parts_m = line.split(maxsplit=1)
+            arg_m = parts_m[1].strip().lower() if len(parts_m) == 2 else ""
+            if arg_m == "pos":
+                arg_m = "part_of_speech"
+            m_battery = build_morphosyntax_battery(heldout=True, seeds_per_rung=4)
+            if arg_m == "all":
+                print(
+                    f"  [Animal 16: {len(MORPH_RUNGS)}-Rung Gender, Number & Part-of-Speech Battery | "
+                    f"{len(m_battery)} Unseen A15 Probes (25.0% floor)]"
+                )
+                by_rm: Dict[str, List[bool]] = {}
+                by_ax: Dict[str, List[bool]] = {}
+                for pr_m in m_battery:
+                    picked_m, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, pr_m.prompt_text, pr_m.choices, max_seq=256
+                    )
+                    ok_m = picked_m == pr_m.gold_text
+                    by_rm.setdefault(pr_m.rung, []).append(ok_m)
+                    by_ax.setdefault(pr_m.axis, []).append(ok_m)
+                tot_m = sum(sum(v) for v in by_rm.values())
+                for r_m in MORPH_RUNGS:
+                    vals_m = by_rm.get(r_m, [])
+                    print(f"    {r_m:<30}: {sum(vals_m)}/{len(vals_m)} ({100.0 * sum(vals_m) / max(1, len(vals_m)):5.1f}%)")
+                for ax_k in ("gender", "number", "part_of_speech"):
+                    vals_a = by_ax.get(ax_k, [])
+                    print(f"    AXIS {ax_k:<25}: {sum(vals_a)}/{len(vals_a)} ({100.0 * sum(vals_a) / max(1, len(vals_a)):5.1f}%)")
+                print(
+                    f"    OVERALL {len(MORPH_RUNGS)}-RUNG MORPHOSYNTAX   : {tot_m}/{len(m_battery)} "
+                    f"({100.0 * tot_m / len(m_battery):5.1f}% vs. 25.0% floor)"
+                )
+            else:
+                pool_m = [
+                    p for p in m_battery if arg_m and (arg_m in p.rung or arg_m == p.axis)
+                ] or list(m_battery)
+                pr_m = rng.choice(pool_m)
+                picked_m, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_m.prompt_text, pr_m.choices, max_seq=256
+                )
+                print(
+                    f"  [Animal 16: Morphosyntax Tracker | Axis={pr_m.axis} | Rung={pr_m.rung} ({pr_m.subkind}) | Unseen A15]"
+                )
+                for pln in pr_m.prompt_text.splitlines()[:-1]:
+                    print("   ", pln)
+                print(f'    [{pg.persona_title()} picks] "{picked_m}"')
+                print(
+                    f'    [Oracle Grammar] "{pr_m.gold_text}" (trap="{pr_m.recency_or_lookup_trap}") -> '
+                    f'{"WIN!" if picked_m == pr_m.gold_text else "MISS"}'
+                )
             continue
         if line == "/demo" and pg.sam_model is not None:
             ep = generate_grid_map_episode(rng.randrange(1_000_000, 9_000_000))
