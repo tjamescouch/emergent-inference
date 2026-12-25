@@ -975,6 +975,83 @@ class BigBabyTalkKinderaEngine:
                 vectors.append([round(float(x), 6) for x in vec])
             return vectors, tot_tok
 
+    def score_options(
+        self,
+        prompt_text: str,
+        options: Sequence[str],
+        *,
+        requested_model: str = "biggest-lily-943m",
+    ) -> Dict[str, Any]:
+        """Prefill `prompt_text` once and score candidate continuations via shared-prefix KV cache."""
+        clean_opts = [str(o) for o in options if str(o).strip()]
+        if not clean_opts:
+            return {"ok": False, "best_option": "", "best_index": -1, "scores": []}
+        with self._lock:
+            self._refresh_anchors_if_reloaded_unlocked()
+            params, L, canonical_model = self._select_params_and_limit(requested_model)
+            tok = self.pg.tokenizer
+            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")):
+                self._capture_probe_unlocked(prompt_text)
+
+            p_ids = list(tok.encode(prompt_text))
+            opt_ids = [list(tok.encode(" " + o.lstrip()))[:12] for o in clean_opts]
+            max_opt = max((len(ids) for ids in opt_ids), default=1)
+            L_use = min(L, max(48, len(p_ids) + max_opt + 4))
+            p_trim = p_ids[-(L_use - max_opt - 2) :] or [0]
+
+            dec = BpeSelKVCacheDecoder(params, max_seq=L_use, dtype=np.float32)
+            root_logits = np.asarray(dec.prefill(p_trim), dtype=np.float64)
+            root_pos = int(dec.pos)
+            root_k = [kc[:root_pos].copy() for kc in dec.k_cache]
+            root_v = [vc[:root_pos].copy() for vc in dec.v_cache]
+
+            def _log_softmax(row: np.ndarray) -> np.ndarray:
+                m = float(np.max(row))
+                return row - (m + float(np.log(np.sum(np.exp(row - m)))))
+
+            root_lp = _log_softmax(root_logits)
+            # Prefix-trie cache: tuple(prefix_token_ids) -> (log_probs_after_prefix, k_slices, v_slices)
+            trie_cache: Dict[Tuple[int, ...], Tuple[np.ndarray, List[np.ndarray], List[np.ndarray]]] = {
+                (): (root_lp, root_k, root_v)
+            }
+
+            scores: List[float] = []
+            for c_ids in opt_ids:
+                if not c_ids:
+                    scores.append(-1e30)
+                    continue
+                ll = float(root_lp[c_ids[0]])
+                for depth_idx in range(1, len(c_ids)):
+                    pref = tuple(c_ids[:depth_idx])
+                    if pref not in trie_cache:
+                        parent_pref = pref[:-1]
+                        _, pk, pv = trie_cache[parent_pref]
+                        p_len = root_pos + len(parent_pref)
+                        dec.pos = p_len
+                        for li in range(dec.nl):
+                            dec.k_cache[li][:p_len] = pk[li]
+                            dec.v_cache[li][:p_len] = pv[li]
+                        nxt_lg = np.asarray(dec.step_token(int(pref[-1])), dtype=np.float64)
+                        new_len = int(dec.pos)
+                        trie_cache[pref] = (
+                            _log_softmax(nxt_lg),
+                            [kc[:new_len].copy() for kc in dec.k_cache],
+                            [vc[:new_len].copy() for vc in dec.v_cache],
+                        )
+                    lp_vec, _, _ = trie_cache[pref]
+                    ll += float(lp_vec[c_ids[depth_idx]])
+                scores.append(ll / float(len(c_ids)))
+
+            best_idx = int(np.argmax(np.asarray(scores, dtype=np.float64)))
+            self._last_gen_ids = opt_ids[best_idx]
+            return {
+                "ok": True,
+                "model": canonical_model,
+                "best_option": clean_opts[best_idx],
+                "best_index": best_idx,
+                "scores": [round(float(s), 5) for s in scores],
+            }
+
     def generate_tokens(
         self,
         messages: Sequence[Dict[str, Any]],
@@ -1254,6 +1331,14 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                         "usage": {"prompt_tokens": n_tok, "total_tokens": n_tok},
                     },
                 )
+                return
+
+            if self.path.startswith("/v1/score_options"):
+                prompt_s = str(body.get("prompt", ""))
+                opts_in = body.get("options") or []
+                opts_list = [str(x) for x in opts_in] if isinstance(opts_in, list) else []
+                req_m = str(body.get("model", "biggest-lily-943m"))
+                self._send_json(200, engine.score_options(prompt_s, opts_list, requested_model=req_m))
                 return
 
             if not self.path.startswith("/v1/chat/completions"):
