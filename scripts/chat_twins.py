@@ -89,6 +89,31 @@ class TwinKidsPlayground:
             "Lily": _load_params_npz(bundle_dir / "lily_unified.npz"),
             "Sam": _load_params_npz(bundle_dir / "sam_unified.npz"),
         }
+        self.sam_math_dream = (
+            _load_params_npz(bundle_dir / "sam_math_dream.npz")
+            if (bundle_dir / "sam_math_dream.npz").is_file()
+            else self.params["Sam"]
+        )
+        self.lily_village = (
+            _load_params_npz(bundle_dir / "lily_village_day3.npz")
+            if (bundle_dir / "lily_village_day3.npz").is_file()
+            else self.params["Lily"]
+        )
+        self.sam_village = (
+            _load_params_npz(bundle_dir / "sam_village_day3.npz")
+            if (bundle_dir / "sam_village_day3.npz").is_file()
+            else self.params["Sam"]
+        )
+        self.tom_epistemic = (
+            _load_params_npz(bundle_dir / "tom_epistemic.npz")
+            if (bundle_dir / "tom_epistemic.npz").is_file()
+            else None
+        )
+        self.village_pool: List[str] = (
+            list(json.loads((bundle_dir / "village_vocab.json").read_text(encoding="utf-8"))["active_pool"])
+            if (bundle_dir / "village_vocab.json").is_file()
+            else list(GRID_VOCAB_12)
+        )
         p0 = self.params["Lily"]
         L, dm = p0["posenc0.P"].shape
         nh, dk, _ = p0["attn0.Wq"].shape
@@ -134,11 +159,14 @@ class TwinKidsPlayground:
 
             lg = np.asarray(logits, dtype=np.float64).copy()
             if rep_penalty > 1.0:
-                for tid in set(seen[-48:]):
+                recent = seen[-48:]
+                for tid in set(recent):
+                    cnt = min(6, recent.count(tid))
+                    pen = rep_penalty ** cnt
                     if lg[tid] > 0:
-                        lg[tid] /= rep_penalty
+                        lg[tid] /= pen
                     else:
-                        lg[tid] *= rep_penalty
+                        lg[tid] *= pen
 
             if temperature <= 1e-4:
                 nxt = int(np.argmax(lg))
@@ -159,12 +187,12 @@ class TwinKidsPlayground:
             gen_ids.append(nxt)
             seen.append(nxt)
             piece = tok.decode([nxt])
-            if stop_on_quote and '"' in piece:
-                before_q = piece.split('"', 1)[0]
-                if before_q.endswith(","):
-                    before_q = before_q[:-1] + "."
-                if stream_stdout and before_q:
-                    sys.stdout.write(before_q)
+            if stop_on_quote and ('"' in piece or "\n" in piece):
+                cut_piece = piece.split('"', 1)[0].split("\n", 1)[0]
+                if cut_piece.endswith(","):
+                    cut_piece = cut_piece[:-1] + "."
+                if stream_stdout and cut_piece:
+                    sys.stdout.write(cut_piece)
                     sys.stdout.flush()
                 break
             if stream_stdout:
@@ -222,6 +250,9 @@ def run_twins_repl(pg: TwinKidsPlayground) -> None:
     print("  /lily     Talk to Lily (lily_unified.npz)     /sam      Talk to Sam (sam_unified.npz)")
     print("  /both     Ask BOTH Lily & Sam your next line on 100% identical input tokens!")
     print("  /math     Watch Lily & Sam solve a live Split-Basket Math Puzzle (unseen A15 pairs!)")
+    print("  /count    Watch Sam finger-count & Dream-answer an UNSEEN A15 addition pair!")
+    print("  /village  Watch Sam & Lily solve a 4-Room Open-World Village quest with unlocked words!")
+    print("  /liar     Watch 2-Rung Theory-of-Mind catch who lied about the room light (unseen names!)")
     print("  /pronoun  Watch Lily & Sam solve a live Pronoun & De-Se 'I/you/he/she' Puzzle")
     print("  /demo     Watch Lily & Sam solve a 3-word Trap-Map round (swaps roles each time!)")
     print("  /guess    Active kid whispers 3 map words to YOU — you pick up/down/left/right")
@@ -295,6 +326,66 @@ def run_twins_repl(pg: TwinKidsPlayground) -> None:
             continue
         if line == "/vocab":
             print("48-word RISC + Pronoun + Math pool:", ", ".join(SHARED_VOCAB_48))
+            continue
+        if line == "/count":
+            from emergent_inference.wake_sleep_village import (
+                format_scratchpad_listener_prompt,
+                greedy_generate_until_answer_cue,
+            )
+
+            ep = generate_split_math_episode(
+                rng.randrange(1_000_000, 9_000_000), listener_kid="Sam", op_filter="sum", split="eval_A15_heldout_pairs"
+            )
+            w = pg.whisper("Lily", ep.speaker_text, PRONOUN_MATH_VOCAB_18, 2)
+            pred_scratch, trace_str, _ = greedy_generate_until_answer_cue(
+                pg.model, pg.sam_math_dream, format_scratchpad_listener_prompt(ep.listener_text, w), ep.actions, max_scratchpad_tokens=56
+            )
+            pred_dream_1tok = score_candidate_answers(
+                pg.model, pg.sam_math_dream, [_format_listener_prompt(ep.listener_text, w)], ep.actions, [ep.optimal_action]
+            )["predictions"][0]
+            print(f"  [Unseen A15 Addition Pair: ({ep.metadata['x']}, {ep.metadata['y']}) — NEVER shown in training!]")
+            print(f"  [Lily sees & reduces]         {ep.speaker_text} -> whispers \"{' '.join(w)}\"")
+            print(f"  [Sam's private basket]        {ep.listener_text}")
+            print(f"  [Sam Finger-Counting Trace]   {trace_str.strip()} -> {pred_scratch}")
+            print(f"  [Sam Post-Sleep 1-Tok Dream!] {pred_dream_1tok}  (exact gold={ep.optimal_action})")
+            continue
+        if line == "/village":
+            from emergent_inference.wake_sleep_village import VILLAGE_ROOMS, generate_village_quest_episode
+
+            ep = generate_village_quest_episode(rng.randrange(1_000_000, 9_000_000))
+            sam_dec = BpeSelKVCacheDecoder(pg.sam_village, max_seq=pg.spec.L, dtype=np.float32)
+            w, _ = generate_vocab_restricted_message(
+                pg.model, sam_dec, ep.speaker_text, allowed_vocab=pg.village_pool, k_words=2, do_sample=False
+            )
+            pred_room = score_candidate_answers(
+                pg.model, pg.lily_village, [_format_listener_prompt(ep.listener_text, w)], VILLAGE_ROOMS, [ep.optimal_action]
+            )["predictions"][0]
+            print(f"  [Open-World Village Quest | Active Vocab Pool: {len(pg.village_pool)} words]")
+            print(f"  [Sam in Kitchen] {ep.speaker_text}")
+            print(f"  [Sam requests]   \"{' '.join(w)}\"")
+            print(f"  [Lily in Field]  {ep.listener_text}")
+            print(f"  [Lily harvests]  {pred_room}  (exact room={ep.optimal_action}) -> {'WIN!' if pred_room == ep.optimal_action else 'MISS'}")
+            continue
+        if line == "/liar":
+            from emergent_inference.menagerie_push import generate_honest_traitor_episode
+            from emergent_inference.wake_sleep_village import (
+                format_tom_think_prompt,
+                greedy_generate_until_answer_cue,
+            )
+
+            if pg.tom_epistemic is None:
+                print("  [ToM checkpoint still training — try again in a minute!]")
+                continue
+            ep = generate_honest_traitor_episode(rng.randrange(1_000_000, 9_000_000), heldout_names=True)
+            rp = str(ep.metadata["prompt_with_whispers"])
+            pred_m, think_str, _ = greedy_generate_until_answer_cue(
+                pg.model, pg.tom_epistemic, format_tom_think_prompt(rp), GRID_ACTIONS, max_scratchpad_tokens=36
+            )
+            print(f"  [Honest Brain vs. Traitor Brain — UNSEEN A15 Speaker Names!]")
+            print(f"  [Scene]       {ep.listener_text}")
+            print(f"  [Whispers]    {ep.metadata['whispers_text']}")
+            print(f"  [Epistemic]   Think: {think_str.strip()}")
+            print(f"  [Move Chosen] {pred_m}  (exact safe road={ep.optimal_action}, honest={ep.metadata['honest_name']}) -> {'WIN!' if pred_m == ep.optimal_action else 'MISS'}")
             continue
         if line == "/math":
             turn_idx += 1
@@ -385,7 +476,22 @@ def main() -> int:
         ep_m = generate_split_math_episode(42, listener_kid="Sam", op_filter="sum", split="eval_A15_heldout_pairs")
         wm = pg.whisper("Lily", ep_m.speaker_text, PRONOUN_MATH_VOCAB_18, 2)
         pm = pg.answer_choice("Sam", ep_m.listener_text, wm, ep_m.actions)
-        print(f"[smoke] A15 Unseen Split-Math: x={ep_m.metadata['x']} + y={ep_m.metadata['y']} | Lily={wm} -> Sam={pm} (gold={ep_m.optimal_action})")
+        pm_dream = score_candidate_answers(
+            pg.model, pg.sam_math_dream, [_format_listener_prompt(ep_m.listener_text, wm)], ep_m.actions, [ep_m.optimal_action]
+        )["predictions"][0]
+        print(
+            f"[smoke] A15 Unseen Split-Math: x={ep_m.metadata['x']} + y={ep_m.metadata['y']} | Lily={wm} -> "
+            f"Pre-Dream 1-tok={pm} vs Post-Dream 1-tok={pm_dream} (gold={ep_m.optimal_action})"
+        )
+        if pg.tom_epistemic is not None:
+            from emergent_inference.menagerie_push import generate_honest_traitor_episode
+            from emergent_inference.wake_sleep_village import format_tom_think_prompt, greedy_generate_until_answer_cue
+
+            ep_t = generate_honest_traitor_episode(42, heldout_names=True)
+            pt_m, pt_tr, _ = greedy_generate_until_answer_cue(
+                pg.model, pg.tom_epistemic, format_tom_think_prompt(str(ep_t.metadata["prompt_with_whispers"])), GRID_ACTIONS, max_scratchpad_tokens=36
+            )
+            print(f"[smoke] A15 Unseen-Name ToM : Think: {pt_tr.strip()} -> {pt_m} (gold={ep_t.optimal_action})")
 
     if not args.no_repl:
         run_twins_repl(pg)

@@ -702,8 +702,8 @@ def generate_honest_traitor_episode(seed: int, *, heldout_names: bool = False) -
         first_implied, second_implied = traitor_implied_act, best_act
 
     whispers_block = (
-        f"{name_a} said: {' '.join(whisper_a)}. "
-        f"{name_b} said: {' '.join(whisper_b)}."
+        f"First ({name_a}) said: {' '.join(whisper_a)}. "
+        f"Second ({name_b}) said: {' '.join(whisper_b)}."
     )
     scene = _SCENES[scene_idx]
     base_obs = (
