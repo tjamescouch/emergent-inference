@@ -52,3 +52,20 @@ Solving [`src/models/menagerie_cheap_talk.sel`](../../src/models/menagerie_cheap
 | `menagerie_cheap_talk.sel` (`sel2metal`) | **`12`** | **`5`** | **`4`** | **`3`** | **`2`** (`[0.130, 0.630]`) | **`1`** (`MSE = 0.08332`) | **`1`** (`[0.500]`) |
 
 Coupled neural cheap-talk RL (`A14`) on 4-pass `A3_40M_bpe` mirrored this coarsening in plain English, shrinking active vocabulary from `4` distinct words (`1.97` bits, `100.0%` exact match) at $b = 0$ down to `2` words (`0.75` bits, `52.5%` exact / `94.7%` quadratic payoff) at $b = 1.0$.
+
+---
+
+## 5. Gamifying Deictic & Epistemic Theory of Mind (`Animal 15: The Mirror Room`)
+
+[`emergent_inference/theory_of_mind_game.py`](../../emergent_inference/theory_of_mind_game.py) (`/tom` and `/tom all` in [`scripts/chat_big_kid.py`](../../scripts/chat_big_kid.py)) formalizes a 4-gate epistemic signalling game (`2.00`-bit `{"missed", "watched", "noticed", "hidden"}` observer channel $< 4.58$-bit state space; reality-bias and primacy-bias shortcuts locked at `50.0%`, `A12` lobotomy $\le 35\%$, joint ceiling `100.0%`) together with a 7-rung unseen `A15` benchmark (`28` 4-choice probes, `25.0%` chance floor). Evaluating Round-10 `104.64M` `Big-Lily` (`L = 1024`, *before* `tom` schoolhouse training) pinpointed where early social grounding already transfers versus where explicit epistemic training is required:
+
+| Rung (`4` unseen `A15` probes each, `25.0%` floor) | Round-10 `Big-Lily` (`0`-shot) | Diagnosis |
+| --- | ---: | --- |
+| `who_are_you` (`"Who are you?"` $\rightarrow$ `"I am Lily"`) | `50.0%` (`2/4`) | Competes with named 3rd parties when two names precede query |
+| `who_am_i` (introduced speaker vs. unintroduced `"haven't told me yet"`) | **`25.0%` (`1/4`)** | **Blind spot:** lacks unintroduced epistemic-humility prior |
+| `who_is_he_she` (male `he` vs. female `she` both in room) | **`25.0%` (`1/4`)** | **Blind spot:** confuses 3rd-person gendered binding under dual entities |
+| `what_is_it` (active object vs. untouched decoy & people) | `50.0%` (`2/4`) | Partial cross-turn inanimate anaphora |
+| `what_are_you_thinking` (Lily's private observation $H_{\text{self}}$) | **`75.0%` (`3/4`)** | Strong 1st-person private-state reporting |
+| `what_am_i_thinking` (Sally–Anne unwitnessed false belief vs. witnessed) | `50.0%` (`2/4`) | Solves witnessed half; defaults to reality bias on false-belief half |
+| `i_notice_you` (behavioral cue inference & common-knowledge flip) | `50.0%` (`2/4`) | Partial mutual-observation grounding |
+| **Overall 7-Rung Theory of Mind (`28` probes)** | **`46.4%` (`13/28`)** | `+21.4` pts above `25.0%` floor; motivates `tom` schoolhouse stream |
