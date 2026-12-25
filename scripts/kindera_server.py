@@ -201,6 +201,7 @@ class BigBabyTalkKinderaEngine:
         self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
         self._last_mech: Dict[str, Any] = {}
         self._static_tensor_stats: Dict[str, Dict[str, float]] = {}
+        self._live_act_tensors: Dict[str, np.ndarray] = {}
         # Run a quick warm forward probe so `/v1/mech_interp` has real activations immediately on page load
         self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
 
@@ -279,6 +280,10 @@ class BigBabyTalkKinderaEngine:
         inv_sqrt_dk = np.float32(1.0 / (dk ** 0.5))
 
         h = Em[ids] + P[:T]
+        tail_t = min(T, 128)
+        live_acts: Dict[str, np.ndarray] = {
+            "act0.embed": np.array(h[-tail_t:], dtype=np.float32, copy=True),
+        }
         future = np.triu(np.ones((T, T), dtype=bool), 1)[None, :, :]
         act_rows: List[List[float]] = []
         attn_rows: List[List[float]] = []
@@ -302,7 +307,8 @@ class BigBabyTalkKinderaEngine:
             mx = np.max(scores, axis=-1, keepdims=True)
             ex = np.exp(scores - mx)
             probs = ex / np.sum(ex, axis=-1, keepdims=True)
-            # Last-token attention concentration across all 16 heads (`max_j P[h, T-1, j]`)
+            live_acts[f"act{b}.attn"] = np.array(probs[:, -tail_t:, -tail_t:], dtype=np.float32, copy=True)
+            # Last-token attention concentration across all heads (`max_j P[h, T-1, j]`)
             head_focus = probs[:, -1, :].max(axis=-1)
             attn_rows.append([round(float(x), 4) for x in head_focus])
 
@@ -315,18 +321,24 @@ class BigBabyTalkKinderaEngine:
             W2 = np.asarray(params[f"ffn{b}.W2"], dtype=np.float32)
             b2 = np.asarray(params[f"ffn{b}.b2"], dtype=np.float32)
             act = np.maximum(n2 @ W1.T + b1, np.float32(0.0))
+            live_acts[f"act{b}.ffn"] = np.array(act[-tail_t:], dtype=np.float32, copy=True)
             relu_pct.append(round(float((act[-1] > 0).mean() * 100.0), 1))
             if b == nl - 1:
                 last_ffn_act = act[-1].copy()
             h = h + act @ W2.T + b2
+            live_acts[f"act{b}.resid"] = np.array(h[-tail_t:], dtype=np.float32, copy=True)
 
             # Block-mean signed residual activation across 32 channel groups on final token
             h_last = h[-1, : n_blocks * blk_sz].reshape(n_blocks, blk_sz).mean(axis=1)
             act_rows.append([round(float(x), 4) for x in h_last])
 
-        nf = _layernorm_np(h[-1]).astype(np.float32)
+        nf_tail = _layernorm_np(h[-tail_t:]).astype(np.float32)
+        nf = nf_tail[-1]
         Wo_out = np.asarray(params["out0.Wo"], dtype=np.float32)
-        logits = Wo_out @ nf
+        logits_tail = nf_tail @ Wo_out.T
+        live_acts["act.logits"] = np.array(logits_tail, dtype=np.float32, copy=True)
+        logits = logits_tail[-1]
+        self._live_act_tensors = live_acts
         self._last_nf = nf
         self._last_ffn_act = last_ffn_act
         self._rebuild_mech_snapshot_unlocked(act_rows, attn_rows, relu_pct, logits, T)
@@ -395,25 +407,35 @@ class BigBabyTalkKinderaEngine:
 
     @staticmethod
     def _classify_tensor_name(name: str, nl: int) -> Tuple[int, str, int]:
-        """Return `(sort_rank, group, layer_index)` for logical axial ordering."""
+        """Return `(sort_rank, group, layer_index)` in exact causal forward-pass order."""
         if name == "embed0.Em":
             return (0, "embed", -1)
         if name == "posenc0.P":
             return (1, "posenc", -1)
+        if name == "act0.embed":
+            return (2, "act_embed", -1)
         m_attn = re.match(r"^attn(\d+)\.(Wq|Wk|Wv|Wo)$", name)
         if m_attn:
             b = int(m_attn.group(1))
             sub = m_attn.group(2)
             sub_ord = {"Wq": 0, "Wk": 1, "Wv": 2, "Wo": 3}[sub]
-            return (10 + b * 10 + sub_ord, sub, b)
+            return (10 + b * 15 + sub_ord, sub, b)
+        m_act = re.match(r"^act(\d+)\.(attn|ffn|resid)$", name)
+        if m_act:
+            b = int(m_act.group(1))
+            sub = m_act.group(2)
+            sub_ord = {"attn": 4, "ffn": 7, "resid": 10}[sub]
+            return (10 + b * 15 + sub_ord, f"act_{sub}", b)
         m_ffn = re.match(r"^ffn(\d+)\.(W1|b1|W2|b2)$", name)
         if m_ffn:
             b = int(m_ffn.group(1))
             sub = m_ffn.group(2)
-            sub_ord = {"W1": 4, "b1": 5, "W2": 6, "b2": 7}[sub]
-            return (10 + b * 10 + sub_ord, sub, b)
+            sub_ord = {"W1": 5, "b1": 6, "W2": 8, "b2": 9}[sub]
+            return (10 + b * 15 + sub_ord, sub, b)
         if name == "out0.Wo":
-            return (10 + nl * 10 + 1, "out", nl)
+            return (10 + nl * 15 + 1, "out", nl)
+        if name == "act.logits":
+            return (10 + nl * 15 + 2, "act_logits", nl)
         return (9999, "other", -1)
 
     @staticmethod
@@ -443,6 +465,11 @@ class BigBabyTalkKinderaEngine:
         with self._lock:
             self._refresh_anchors_if_reloaded_unlocked()
             params = self.pg.params
+            live_acts = getattr(self, "_live_act_tensors", None) or {}
+            if not live_acts:
+                self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+                live_acts = getattr(self, "_live_act_tensors", None) or {}
+            combined: Dict[str, np.ndarray] = {**params, **live_acts}
             nl = int(self.pg.spec.NL)
             cache = getattr(self, "_static_tensor_stats", None)
             if cache is None:
@@ -450,18 +477,19 @@ class BigBabyTalkKinderaEngine:
                 self._static_tensor_stats = cache
 
             ordered_keys = sorted(
-                params.keys(),
+                combined.keys(),
                 key=lambda k: (self._classify_tensor_name(k, nl)[0], k),
             )
             plastic_set = {"out0.Wo", self._w2_key}
             tensors_out: List[Dict[str, Any]] = []
             for k in ordered_keys:
-                arr = np.asarray(params[k], dtype=np.float32)
+                arr = np.asarray(combined[k], dtype=np.float32)
                 _, grp, layer_idx = self._classify_tensor_name(k, nl)
+                is_act = k in live_acts
                 is_plastic = k in plastic_set
-                if is_plastic or k not in cache:
+                if is_act or is_plastic or k not in cache:
                     stats = self._fast_tensor_summary(arr)
-                    if not is_plastic:
+                    if not (is_act or is_plastic):
                         cache[k] = stats
                 else:
                     stats = cache[k]
@@ -480,6 +508,7 @@ class BigBabyTalkKinderaEngine:
                         "numel": int(arr.size),
                         "layer": layer_idx,
                         "group": grp,
+                        "is_activation": is_act,
                         "is_3d_heads": is_3d,
                         "n_heads": int(arr.shape[0]) if is_3d else 0,
                         "has_delta": is_plastic,
@@ -499,6 +528,8 @@ class BigBabyTalkKinderaEngine:
                 "persona": "Biggest-Lily" if is_biggest else self.pg.persona_title(),
                 "total_parameters": int(self.pg.active_param_count()),
                 "total_tensors": len(tensors_out),
+                "parameter_tensors": len(params),
+                "activation_tensors": len(live_acts),
                 "layers": nl,
                 "d_model": int(em_shape[1]),
                 "vocab_size": int(em_shape[0]),
@@ -518,11 +549,14 @@ class BigBabyTalkKinderaEngine:
         head: int = -1,
         mode: str = "w",
     ) -> Tuple[np.ndarray, List[int], int]:
-        """Extract canonical 2D `[rows, cols]` matrix for a single tensor `name`."""
+        """Extract canonical 2D `[rows, cols]` matrix for a parameter or live activation tensor `name`."""
         params = self.pg.params
-        raw = np.asarray(params[name], dtype=np.float32)
+        live_acts = getattr(self, "_live_act_tensors", None) or {}
+        is_act = name in live_acts
+        src_dict = live_acts if is_act else params
+        raw = np.asarray(src_dict[name], dtype=np.float32)
         orig_shape = [int(x) for x in raw.shape]
-        if mode == "dw":
+        if mode == "dw" and not is_act:
             if name == "out0.Wo":
                 arr = raw - self._anchor_wo
             elif name == self._w2_key:
@@ -539,7 +573,7 @@ class BigBabyTalkKinderaEngine:
                 mat = arr[head]
                 selected_head = int(head)
             else:
-                if arr.shape[1] > arr.shape[2]:
+                if not is_act and arr.shape[1] > arr.shape[2]:
                     mat = arr.transpose(1, 0, 2).reshape(arr.shape[1], arr.shape[0] * arr.shape[2])
                 else:
                     mat = arr.reshape(arr.shape[0] * arr.shape[1], arr.shape[2])
@@ -564,8 +598,10 @@ class BigBabyTalkKinderaEngine:
         """Extract an Axial (`XY`), Coronal (`ZY`), or Sagittal (`ZX`) Multiplanar Reformat float32 slice."""
         with self._lock:
             params = self.pg.params
-            if name not in params:
+            live_acts = getattr(self, "_live_act_tensors", None) or {}
+            if name not in params and name not in live_acts:
                 raise KeyError(f"Unknown tensor: {name}")
+            is_act = name in live_acts
             nl = int(self.pg.spec.NL)
             _, grp, layer_idx = self._classify_tensor_name(name, nl)
             base_mat, orig_shape, selected_head = self._extract_2d_layer_matrix_unlocked(
@@ -576,7 +612,10 @@ class BigBabyTalkKinderaEngine:
             if plane_norm not in ("axial", "coronal", "sagittal"):
                 plane_norm = "axial"
 
-            stackable_groups = {"Wq", "Wk", "Wv", "Wo", "W1", "b1", "W2", "b2"}
+            stackable_groups = {
+                "Wq", "Wk", "Wv", "Wo", "W1", "b1", "W2", "b2",
+                "act_attn", "act_ffn", "act_resid",
+            }
             used_coord = -1
             z_depth = 1
 
@@ -585,7 +624,15 @@ class BigBabyTalkKinderaEngine:
                 used_coord = max(0, layer_idx)
                 z_depth = nl if grp in stackable_groups else (int(orig_shape[0]) if len(orig_shape) == 3 else 1)
             elif grp in stackable_groups and nl > 1:
-                prefix = "attn" if grp in ("Wq", "Wk", "Wv", "Wo") else "ffn"
+                if grp.startswith("act_"):
+                    prefix = "act"
+                    suf = grp[4:]
+                elif grp in ("Wq", "Wk", "Wv", "Wo"):
+                    prefix = "attn"
+                    suf = grp
+                else:
+                    prefix = "ffn"
+                    suf = grp
                 z_depth = nl
                 if plane_norm == "coronal":
                     # Coronal (ZY): fixed input column X = coord, stacked across all Z = 0..NL-1 -> `[NL, axial_rows]`
@@ -594,7 +641,7 @@ class BigBabyTalkKinderaEngine:
                     rows_z = []
                     for b in range(nl):
                         m_b, _, _ = self._extract_2d_layer_matrix_unlocked(
-                            f"{prefix}{b}.{grp}", head=head, mode=mode
+                            f"{prefix}{b}.{suf}", head=head, mode=mode
                         )
                         rows_z.append(m_b[:, col_x])
                     mat = np.stack(rows_z, axis=0)
@@ -605,7 +652,7 @@ class BigBabyTalkKinderaEngine:
                     rows_z = []
                     for b in range(nl):
                         m_b, _, _ = self._extract_2d_layer_matrix_unlocked(
-                            f"{prefix}{b}.{grp}", head=head, mode=mode
+                            f"{prefix}{b}.{suf}", head=head, mode=mode
                         )
                         rows_z.append(m_b[row_y, :])
                     mat = np.stack(rows_z, axis=0)
@@ -652,6 +699,7 @@ class BigBabyTalkKinderaEngine:
             meta = {
                 "name": name,
                 "group": grp,
+                "is_activation": is_act,
                 "layer": layer_idx,
                 "plane": plane_norm,
                 "coord": int(used_coord),
