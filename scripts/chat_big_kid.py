@@ -500,7 +500,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
             arg_t = parts_t[1].strip().lower() if len(parts_t) == 2 else ""
             battery = build_seven_rung_tom_battery(heldout=True, seeds_per_role=4)
             if arg_t == "all":
-                print("  [Animal 15: 7-Rung Deictic & Epistemic Theory-of-Mind Battery | 28 Unseen A15 Probes (25.0% floor)]")
+                print(f"  [Animal 15: {len(TOM_ROLES)}-Rung Deictic & Non-Spatial Theory-of-Mind Battery | {len(battery)} Unseen A15 Probes (25.0% floor)]")
                 by_r: Dict[str, List[bool]] = {}
                 for pr_t in battery:
                     picked_t, _ = score_options_shared_prefix_kv(
@@ -512,7 +512,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
                 for r_k in TOM_ROLES:
                     vals_r = by_r.get(r_k, [])
                     print(f"    {r_k:<24}: {sum(vals_r)}/{len(vals_r)} ({100.0 * sum(vals_r) / max(1, len(vals_r)):5.1f}%)")
-                print(f"    OVERALL 7-RUNG ToM      : {tot_hits}/{len(battery)} ({100.0 * tot_hits / len(battery):5.1f}% vs. 25.0% floor)")
+                print(f"    OVERALL {len(TOM_ROLES)}-RUNG ToM     : {tot_hits}/{len(battery)} ({100.0 * tot_hits / len(battery):5.1f}% vs. 25.0% floor)")
             else:
                 pool_t = [p for p in battery if arg_t and arg_t in p.role] or list(battery)
                 pr_t = rng.choice(pool_t)
