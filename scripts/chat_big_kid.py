@@ -206,6 +206,7 @@ class BigLilyPlayground:
         seen: List[int] = list(ctx_ids)
         rng = np.random.default_rng()
 
+        first_piece = True
         for _ in range(max_new_tokens):
             if dec.pos >= L:
                 break
@@ -233,6 +234,9 @@ class BigLilyPlayground:
             gen_ids.append(nxt)
             seen.append(nxt)
             piece = tok.decode([nxt])
+            if first_piece:
+                piece = piece.lstrip(" ")
+                first_piece = False
             if "\n" in piece or (stop_on_quote and '"' in piece):
                 cut_p = piece.split("\n", 1)[0]
                 if stop_on_quote:
@@ -497,10 +501,9 @@ def run_repl(pg: BigLilyPlayground) -> None:
             print(f"  [Big-Lily 104M picks]   {pred}  (exact BFS={ep.optimal_action}) -> {'WIN!' if pred == ep.optimal_action else 'MISS'}")
             continue
 
-        # Dramatic play-style pre-utterance speaker format (`James: ...\nMe: `):
-        # Eliminates post-quote speaker ambiguity (preventing Turn 2+ Tom / narrator drift)
-        # while using `Me:` so zero persona name ("Lily") is leaked into the prompt!
-        cur = f"James: {line}\nMe: "
+        # Dramatic play-style pre-utterance speaker format (`James: ...\nMe:`):
+        # NOTE: No trailing space after `Me:` so Byte-BPE emits natural `Ġ`-prefixed words (`" Hello"`, `" My"`)!
+        cur = f"James: {line}\nMe:"
         budget = pg.spec.L - 84
         used = len(pg.tokenizer.encode(cur))
         kept: List[str] = []
@@ -547,7 +550,7 @@ def main() -> int:
     pg = BigLilyPlayground(Path(args.bundle))
     if args.smoke_test:
         sys.stdout.write(f"[smoke] Unprompted Big-Lily ({pg.active_param_count()/1e6:.2f}M, L={pg.spec.L}): ")
-        pg.stream_reply("James: What is your name?\nMe: ", temperature=0.0, stop_on_quote=False)
+        pg.stream_reply("James: What is your name?\nMe:", temperature=0.0, stop_on_quote=False)
         ep_d = generate_incontext_dialect_episode(42, heldout_words=True)
         pd = score_candidate_answers(pg.model, pg.params, [ep_d.prompt_text], VILLAGE_ROOMS, [ep_d.optimal_action])["predictions"][0]
         print(f"[smoke] 5-Round A15 In-Context Dialect ({len(pg.tokenizer.encode(ep_d.prompt_text))} tok): pred={pd} (gold={ep_d.optimal_action})")
