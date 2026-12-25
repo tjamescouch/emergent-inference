@@ -1,0 +1,31 @@
+-- src/models/menagerie_cheap_talk.sel: Crawford & Sobel (1982) biased-adviser cheap talk in Selection Calculus.
+--
+-- Models asymmetric-interest signalling (Animal 7 & Ablation A14 in `docs/MENAGERIE.md`):
+--   - Nature draws hidden state index `h` (`[1]` in `0..NH_STATES-1`) with value `hv` (`[1]` in `[0, 1]`).
+--   - `Agent0` (`sender`) prefers receiver action `ts = hv + BIAS` (`[1]`) offset by conflict-of-interest
+--     bias `b >= 0`, and emits a distribution over `M_CODES` cheap-talk words via soft selection `%`.
+--   - Against receiver interpretation `A_rec[M_CODES]` (`a*(m) = E[hv | m]`), `sender` minimizes its
+--     quadratic distortion `(A_rec[m] - ts)^2` plus small logit anchor `TAU`.
+
+Dtr = data(Htr, Hval, TargetS)
+
+snd(nh, mc) ? E_log[nh, mc] = \h. E_log[h[0]]
+sender = snd(NH_STATES, M_CODES)
+
+sender_loss(e_l, ts) =
+  E[m ~ %[m; TEMP] (0.0 - e_l[m])]
+    ((A_rec[m] - ts[0]) * (A_rec[m] - ts[0]) + TAU * (e_l[m] * e_l[m]))
+
+receiver_loss(e_l, hv) =
+  E[m ~ %[m; TEMP] (0.0 - e_l[m])]
+    ((A_rec[m] - hv[0]) * (A_rec[m] - hv[0]))
+
+fit = @ E[(h, hv, ts) ~ Dtr]
+  sender_loss(sender(h), ts)
+fit via adam(0.08, 250) batch 24 measure 24
+
+expected_sender_mse = E[(h, hv, ts) ~ Dtr]
+  sender_loss(sender(h), ts)
+
+expected_receiver_mse = E[(h, hv, ts) ~ Dtr]
+  receiver_loss(sender(h), hv)

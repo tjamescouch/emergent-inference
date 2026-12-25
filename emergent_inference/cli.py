@@ -291,6 +291,24 @@ def build_parser() -> argparse.ArgumentParser:
     pabl.add_argument("--diff", action="store_true")
     pabl.add_argument("-o", "--out", default=None)
 
+    ppush = sub.add_parser(
+        "menagerie-push",
+        help="Run extended Menagerie studies: Animal 7 SEL cheap-talk staircase, Animal 6 Honest/Traitor ToM, Animal 2 scaling, and untruncated Animal 1.",
+    )
+    ppush.add_argument(
+        "--ckpts",
+        required=True,
+        help="Comma-separated bigbabytalk checkpoints across the scaling ladder (e.g. A2_1M4_bpe,A2_20M_bpe,A3_40M_bpe,A2_80M_bpe).",
+    )
+    ppush.add_argument("--backend", choices=("cpu", "metal-f32", "metal-df64", "auto"), default="metal-f32")
+    ppush.add_argument("--train-episodes", type=int, default=320)
+    ppush.add_argument("--eval-episodes", type=int, default=160)
+    ppush.add_argument("--sft-steps", type=int, default=80)
+    ppush.add_argument("--rl-rounds", type=int, default=3)
+    ppush.add_argument("--rl-steps-per-round", type=int, default=12)
+    ppush.add_argument("--out-json", default=str(REPO_ROOT / "runs" / "menagerie" / "menagerie_push.json"))
+    ppush.add_argument("--out-md", default=str(REPO_ROOT / "docs" / "MENAGERIE_PUSH.md"))
+
     return parser
 
 
@@ -346,6 +364,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0 if res.get("step0_passed", False) else 1
+
+    if args.command == "menagerie-push":
+        from emergent_inference.menagerie_push import run_full_menagerie_push
+
+        ckpts = [Path(x.strip()) for x in args.ckpts.split(",") if x.strip()]
+        run_full_menagerie_push(
+            ckpt_paths=ckpts,
+            backend=args.backend,
+            train_episodes=args.train_episodes,
+            eval_episodes=args.eval_episodes,
+            sft_steps=args.sft_steps,
+            rl_rounds=args.rl_rounds,
+            rl_steps_per_round=args.rl_steps_per_round,
+            out_json_path=Path(args.out_json),
+            out_md_path=Path(args.out_md),
+        )
+        return 0
 
     if args.command == "menagerie":
         from emergent_inference.ladder_ablation import (

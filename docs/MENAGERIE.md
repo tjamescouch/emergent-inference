@@ -4,7 +4,7 @@
 
 A reformulation of the whisper chess, "RISC for agents", hint ladder, and emergent-inference threads as one family of signalling games with a shared set of knockouts and readouts. This document extends [docs/PLAN.md](PLAN.md) while preserving Generator v2 and all locked evaluation set SHA-256 hashes in [data/eval/manifest.json](../data/eval/manifest.json).
 
-> **Empirical readout (2026-12-24):** See [**docs/PRELIMINARY_MENAGERIE.md**](PRELIMINARY_MENAGERIE.md) and [**docs/RESULTS_MENAGERIE.md**](RESULTS_MENAGERIE.md) for the narrative synthesis connecting progressive channel compression to order-unraveling and Theory of Mind, along with the completed `SEL` discrete-channel ceilings, Step 1 zero-training ablations on Animals 2 & 3 (`84M` TinyStories reaching `60.0%` / `49.4%` gap closed on `referential_objects`), and the completed Animal 1 Hint-Ladder Stages 1–3 knockouts (`240` episodes/stage on Apple Silicon Metal, confirming `100.0%` Level-0 copying, the Level-1 multi-hop binding cliff at `15` steps where `A9` full-info controls also sit at `50%`, and `19.7x` perplexity drift when `SelMutator` removes the `A7` KL anchor).
+> **Empirical readout (2026-12-24):** See [**docs/PRELIMINARY_MENAGERIE.md**](PRELIMINARY_MENAGERIE.md), [**docs/RESULTS_MENAGERIE.md**](RESULTS_MENAGERIE.md), and [**docs/MENAGERIE_PUSH.md**](MENAGERIE_PUSH.md) for the narrative synthesis connecting progressive channel compression to order-unraveling and Theory of Mind, the pure-SEL Crawford & Sobel (1982) cheap-talk staircase ([`src/models/menagerie_cheap_talk.sel`](../src/models/menagerie_cheap_talk.sel)), `Animal 6` (*Honest Brain, Traitor Brain*) across unseen speaker names, multi-step protocol scaling on `Animal 2` (`2.9M -> 84.3M`), and the untruncated `Animal 1` diagnostic on Apple Silicon Metal.
 
 ---
 
@@ -70,8 +70,8 @@ Per Section 7 (*"Give the script a larger pool than needed and let A5 prune it"*
 | **3** | **Target among similar objects** | `Agent0` sees target prototype & contrast set $H$ ($>6$ bits); `Agent1` sees 4 candidates in private shuffled slots (`one`..`four`) and picks match | Exact target match | Composing discriminating attributes (`big`, `dark`, `near`, `left`) | **Implemented + `SEL` encoder ceiling** |
 | **4** | Whisper chess | Brain sees Stockfish line, hand moves | Stockfish centipawn loss | Advice under $<5$-bit move-index threshold | Design / demonstration |
 | **5** | Team whisper chess | Two brain-and-hand teams, four models | Stockfish | Competing vocabularies; dialects | Design |
-| **6** | Honest brain, traitor brain | One hand, two opposite-goal advisers | Solver / Stockfish | Checking claims, asking why | Design |
-| **7** | Biased adviser | `Agent0` payoff offset by bias $b$ (Crawford & Sobel 1982) | Closed-form quadratic/step | Equilibrium vocabulary coarsening as $b$ grows | Design |
+| **6** | **Honest brain, traitor brain** | One hand, two opposite-goal advisers (`50/50` order, symmetric BoW-invariant whispers + local light check) | Exact BFS solver | Checking claims, binding speaker identity, zero-shot unseen names (`A15`) | **Implemented & trained (`sel2metal`)** |
+| **7** | **Biased adviser** | `Agent0` payoff offset by bias $b$ (Crawford & Sobel 1982) | Closed-form quadratic | Equilibrium vocabulary coarsening (`12 -> 5 -> 4 -> 3 -> 2 -> 1`) as $b$ grows (`A14`) | **Implemented (`menagerie_cheap_talk.sel` + neural `A14`)** |
 | **8** | Bargaining | Private valuations on both sides | Programmatic surplus | Commit, refuse, offer | Named only |
 
 For **Games 2 and 3**, [`src/models/menagerie_encoder.sel`](../src/models/menagerie_encoder.sel) expresses the joint encoder-decoder channel optimization directly in Selection Calculus (`sel2metal`), computing the information-theoretic payoff ceiling at each discrete capacity $M = |V|^k$ (or arbitrary codebook size $M \in \{1, 2, 4, 8, 16, 32\}$) to measure how close plain-English words in `SHARED_VOCAB_32` get.

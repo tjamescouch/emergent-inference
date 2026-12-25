@@ -36,7 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MENAGERIE_ENCODER_SEL = REPO_ROOT / "src" / "models" / "menagerie_encoder.sel"
 EMERGENT_GAME_BPE_SEL = REPO_ROOT / "src" / "models" / "emergent_game_bpe.sel"
 
-GameId = Literal["logic_split", "grid_map", "referential_objects"]
+GameId = Literal["logic_split", "grid_map", "referential_objects", "honest_traitor", "biased_adviser"]
 
 # Shared 32-word starting RISC pool (|V| = 32 -> 5.0 bits/word).
 # Includes 28 functional operators/selectors/axes/attributes across Games 1-3 plus

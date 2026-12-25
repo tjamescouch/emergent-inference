@@ -24,6 +24,7 @@ NamedSelAblation = Literal[
     "unclipped_pg",
     "single_layer",
     "no_pos_bias",
+    "cheap_talk_no_anchor",
 ]
 
 EXTENDED_BYPASSABLE = BYPASSABLE | {"rms", "silu"}
@@ -127,6 +128,16 @@ def build_named_sel_ablation(
             if s.kind == "drop_stage" and s.where == "net" and "drop stage `posenc(" in s.text
         ]
         chosen = alibi_sites if alibi_sites else posenc_sites
+    elif ablation == "cheap_talk_no_anchor":
+        # Drop `+ TAU * (e_l[m] * e_l[m])` inside `sender_loss` of `menagerie_cheap_talk.sel`
+        chosen = [
+            s
+            for s in mutator.sites
+            if s.kind == "drop_term"
+            and s.where == "sender_loss"
+            and s.detail == "right"
+            and s.text.startswith("drop term `TAU *")
+        ]
     else:
         raise ValueError(f"Unknown named SEL ablation: {ablation!r}")
 
@@ -148,6 +159,7 @@ def summarize_model_ablations(model_path: Path) -> Dict[str, object]:
         "unclipped_pg",
         "single_layer",
         "no_pos_bias",
+        "cheap_talk_no_anchor",
     )
     for name in candidates:
         try:
