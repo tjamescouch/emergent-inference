@@ -157,3 +157,74 @@ def test_end_to_end_sel_stream_cpu_mini_rehearsal(tmp_path: Path, reward_mode: s
     assert (tmp_path / "docs" / "RESULTS_SEL.md").exists()
     text = (tmp_path / "docs" / "RESULTS_SEL.md").read_text(encoding="utf-8")
     assert "`G-KL`" in text and "`S-trace`" in text
+
+
+def test_kv_cache_decoder_parity_and_planted_alibi_bug() -> None:
+    """Verify `R208KVCacheDecoder` matches uncached `forward_r2_08_numpy` to `< 1e-12` in `float64`,
+    and that a planted ALiBi distance bug fails the parity check (`THESIS.md` T4).
+    """
+    from emergent_inference.sel_stream import R208KVCacheDecoder, forward_r2_08_numpy
+
+    spec = SelR208Spec(name="kv_parity", L=32, DM=24, NH=4, DK=6, DHG=48, NL=2, V=128, batch=2)
+    params = init_r2_08_params_numpy(spec, seed=17, dtype=np.float64)
+    dec = R208KVCacheDecoder(params, max_seq=64, dtype=np.float64)
+
+    prompt = [5, 19, 42, 7, 88, 12]
+    logits_prefill = dec.prefill(prompt)
+    logits_ref0 = forward_r2_08_numpy(params, np.asarray(prompt, dtype=np.int32), dtype=np.float64)[-1]
+    assert np.max(np.abs(logits_prefill - logits_ref0)) < 1e-12
+
+    seq = list(prompt)
+    for next_tok in (33, 91, 4, 77, 105):
+        seq.append(next_tok)
+        logits_step = dec.step_token(next_tok)
+        logits_ref = forward_r2_08_numpy(params, np.asarray(seq, dtype=np.int32), dtype=np.float64)[-1]
+        assert np.max(np.abs(logits_step - logits_ref)) < 1e-12
+
+    # Planted bug: corrupt cached position counter by +1 and verify parity check refutes it
+    dec.pos += 1
+    bad_logits = dec.step_token(11)
+    good_logits = forward_r2_08_numpy(params, np.asarray(seq + [11], dtype=np.int32), dtype=np.float64)[-1]
+    assert np.max(np.abs(bad_logits - good_logits)) > 1e-4
+
+
+def test_fixed_vocab_bigbabytalk_bpe_json_without_oob_growth(tmp_path: Path) -> None:
+    """Loading a `bpe.json` checkpoint directory where `' yes'` splits into 2 tokens must not
+    grow `vocab_size` past `embed0.Em.shape[0]`, and must run `run_sel_full_pipeline` cleanly.
+    """
+    _require_sel2metal()
+    ckpt_dir = tmp_path / "ckpt_bbt"
+    ckpt_dir.mkdir(parents=True)
+
+    # Only 2 merges (' n' -> 256, ' no' -> 257), so ' no' is 1 token [257] while ' yes' is 4 bytes!
+    merges = [[32, 110, 256], [256, 111, 257]]
+    (ckpt_dir / "bpe.json").write_text(
+        json.dumps({"version": 1, "vocab_size": 258, "merges": merges}),
+        encoding="utf-8",
+    )
+    spec = SelR208Spec(name="bbt_dir_test", L=64, DM=16, NH=2, DK=8, DHG=32, NL=1, V=258, batch=2)
+    params = init_r2_08_params_numpy(spec, seed=3, dtype=np.float32)
+    np.savez(ckpt_dir / "best.npz", **{f"p::{k}": v for k, v in params.items()})
+
+    eval_dir = tmp_path / "data" / "eval"
+    eval_dir.mkdir(parents=True)
+    for sname in ("in_distribution", "deeper", "reworded", "external"):
+        p = generate_problem(seed=9100, depth=1, token_counter=approximate_bpe_token_count, min_premise_tokens=20)
+        d = p.to_json_dict()
+        d["set_name"] = sname
+        d["all_premises_text"] = p.all_premises_text
+        (eval_dir / f"{sname}.jsonl").write_text(json.dumps(d) + "\n", encoding="utf-8")
+
+    res = run_sel_full_pipeline(
+        repo_root=tmp_path,
+        ckpt_path=ckpt_dir,
+        backend="cpu",
+        episodes=2,
+        batch_size=2,
+        num_seeds=1,
+        depths=(1,),
+        enforce_step0_gate=False,
+        min_premise_tokens=20,
+    )
+    assert res["step0_passed"] is True
+    assert (tmp_path / "runs" / "sel" / "arm_P_baseline.json").exists()

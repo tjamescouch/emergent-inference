@@ -62,3 +62,7 @@ clean:
 ## Stream 2 (sel / sel2metal): full 6-arm reproduction writing docs/RESULTS_SEL.md (pass SEL_ARGS="--ckpt ...").
 sel-reproduce: check-env phase1
 	MPLCONFIGDIR=$(MPLCONFIGDIR) PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m emergent_inference.cli sel-run $(SEL_ARGS)
+
+## Menagerie signalling games & ablations (Games 1-3, Hint Ladder, RISC A1-A16 via sel2metal).
+menagerie:
+	MPLCONFIGDIR=$(MPLCONFIGDIR) PYTHONPATH=$(PYTHONPATH) $(PYTHON) -m emergent_inference.cli menagerie $(SEL_ARGS)
