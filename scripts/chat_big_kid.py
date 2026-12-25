@@ -56,6 +56,11 @@ from emergent_inference.grammar_tense_games import (  # noqa: E402
     generate_reversible_grammar_episode,
     generate_tense_world_state_episode,
 )
+from emergent_inference.cooperative_quest import (  # noqa: E402
+    COOP_ROOMS,
+    generate_cooperative_quest_episode,
+    score_cooperative_quest_outcome,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -279,6 +284,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /grammar  Watch Big-Lily unravel Active/Passive, Relative Clauses, or Past-Perfect Timeline!")
     print("  /dialect  Watch Big-Lily learn a fresh 4-word village dialect live in-context (Rounds 1..5)")
     print("  /fog      Watch Big-Lily catch an unseen liar in thick fog by remembering Rounds 1..3!")
+    print("  /coop     Watch 2-player 3-turn Cooperative Blueprint & Scout Relay (Sam <-> Big-Lily, A15 unseen!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
     print("=" * 94)
@@ -411,6 +417,33 @@ def run_repl(pg: BigLilyPlayground) -> None:
             for ln in ep.prompt_text.splitlines()[:-1]:
                 print("   ", ln)
             print(f"  [Big-Lily 104M picks] {pred}  (gold={ep.optimal_action}, honest={ep.metadata['honest_name']}) -> {'WIN!' if pred == ep.optimal_action else 'MISS'}")
+            continue
+        if line == "/coop":
+            ep_c = generate_cooperative_quest_episode(rng.randrange(1_000_000, 9_000_000), heldout=True)
+            print("  [Animal 14: 2-Player 3-Turn Cooperative Blueprint & Scout Relay | Unseen A15 Domain]")
+            print(f"    [Sam sees]       {ep_c.sam_private_view}")
+            print(f"    [Big-Lily sees]  {ep_c.lily_private_view}")
+            print(f"    [Turn 1 Sam -> Lily]  \"{ep_c.oracle_sam_turn1}\"")
+            sys.stdout.write('    [Turn 2 Lily -> Sam]  "')
+            sys.stdout.flush()
+            lily_t2 = pg.stream_reply(ep_c.format_lily_turn2_prompt(ep_c.oracle_sam_turn1), temperature=0.0, max_new_tokens=36)
+            msg_for_sam = lily_t2 if (ep_c.needed_item_a in lily_t2.lower()) else ep_c.oracle_lily_turn2
+            sam_r1 = score_candidate_answers(
+                pg.model,
+                pg.params,
+                [ep_c.format_sam_step1_blind_prompt(ep_c.oracle_sam_turn1, msg_for_sam)],
+                COOP_ROOMS,
+                [ep_c.safe_gather_room],
+            )["predictions"][0]
+            lily_s2 = score_candidate_answers(
+                pg.model,
+                pg.params,
+                [ep_c.format_lily_step2_prompt(ep_c.oracle_sam_turn1, msg_for_sam, ep_c.oracle_sam_turn3_report)],
+                ep_c.shrine_choices,
+                [ep_c.target_shrine],
+            )["predictions"][0]
+            res_c = score_cooperative_quest_outcome(ep_c, sam_step1_room=sam_r1, lily_step2_shrine=lily_s2)
+            print(f"    [Turn 3 Execution]    Sam enters={sam_r1} (safe={ep_c.safe_gather_room}, trap={ep_c.hazard_room}) | Lily unlocks={lily_s2} (gold={ep_c.target_shrine}) -> {'JOINT WIN!' if res_c['joint_win'] else 'PARTIAL/MISS'}")
             continue
         if line == "/demo" and pg.sam_model is not None:
             ep = generate_grid_map_episode(rng.randrange(1_000_000, 9_000_000))
