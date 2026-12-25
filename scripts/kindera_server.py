@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -210,13 +211,32 @@ class BigBabyTalkKinderaEngine:
         self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
         self._last_mech: Dict[str, Any] = {}
         self._static_tensor_stats: Dict[str, Dict[str, float]] = {}
+        self._edit_anchors: Dict[str, np.ndarray] = {}
         self._live_act_tensors: Dict[str, np.ndarray] = {}
         self._act_valid_tokens: int = 1
+        self._context_seq: int = 0
+        self._context_history: List[Dict[str, Any]] = []
         # Fixed-size preallocated 8.0 MiB float32 output scratch buffer (reused on every /v1/weights/slice call)
         self._fixed_slice_buf = np.empty((MAX_SLICE_VOXELS,), dtype="<f4")
         self._init_fixed_activation_buffers_unlocked()
         # Run a quick warm forward probe so `/v1/mech_interp` has real activations immediately on page load
-        self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+        boot_probe = '"You are Lily, you like to play." said James.\n"'
+        self._capture_probe_unlocked(boot_probe)
+        self._record_context_snapshot_unlocked(
+            kind="boot_probe",
+            model=self._canonical_model_id_unlocked(),
+            context_limit=int(self.pg.spec.L),
+            tight_kv=64,
+            raw_prompt=boot_probe,
+            ctx_ids=list(self.pg.tokenizer.encode(boot_probe)),
+            out_ids=[],
+            messages=[{"role": "system", "content": "You are Lily, you like to play."}],
+            output_text="",
+            temperature=0.36,
+            top_p=0.88,
+            max_new_tokens=56,
+            scored_options=None,
+        )
 
     def _load_override_npz_unlocked(self, npz_path: Path) -> None:
         from emergent_inference.menagerie import SelBpeSpec
@@ -299,6 +319,74 @@ class BigBabyTalkKinderaEngine:
             return self.pg.sam_params, s_L, "lily-23m"
         return self.pg.params, int(self.pg.spec.L), self._canonical_model_id_unlocked()
 
+    def _discover_active_diloco_hub_dir_unlocked(self) -> Optional[Path]:
+        active_ckpt = getattr(self, "_active_ckpt_path", None)
+        if active_ckpt is not None and active_ckpt.parent.name == "hub" and active_ckpt.parent.is_dir():
+            return active_ckpt.parent
+        base = getattr(self, "_override_npz", None)
+        if base is not None and base.parent.is_dir():
+            hubs = sorted(base.parent.glob("diloco*/hub"))
+            if hubs:
+                return hubs[-1]
+        return None
+
+    def _export_online_diloco_delta_unlocked(self) -> Optional[Dict[str, Any]]:
+        """Export sparse Kindera online learning + CT brush deltas (`anchor - current`) to DiLoCo Hub `online_inbox/`."""
+        hub_dir = self._discover_active_diloco_hub_dir_unlocked()
+        if hub_dir is None:
+            return None
+        inbox_dir = hub_dir / "online_inbox"
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+        delta_npz = inbox_dir / "kindera_sparse_delta.npz"
+        manifest_p = inbox_dir / "kindera_manifest.json"
+
+        sparse_arrays: Dict[str, np.ndarray] = {}
+        edited_names: List[str] = []
+        sq_norm = 0.0
+
+        candidates: List[Tuple[str, np.ndarray]] = [
+            ("out0.Wo", self._anchor_wo),
+            (self._w2_key, self._anchor_w2),
+        ]
+        edit_anchors = getattr(self, "_edit_anchors", None) or {}
+        for ek, orig_arr in edit_anchors.items():
+            if ek not in ("out0.Wo", self._w2_key) and ek in self.pg.params:
+                candidates.append((ek, orig_arr))
+
+        for k_name, anchor_arr in candidates:
+            if k_name not in self.pg.params:
+                continue
+            # DiLoCo convention (`diloco.py:1192`): `d = theta_start - theta_worker`
+            diff = np.asarray(anchor_arr, dtype=np.float32) - np.asarray(self.pg.params[k_name], dtype=np.float32)
+            n2 = float(np.dot(diff.ravel(), diff.ravel()))
+            if n2 > 1e-14:
+                sparse_arrays[f"d::{k_name}"] = np.ascontiguousarray(diff.astype(np.float16))
+                edited_names.append(k_name)
+                sq_norm += n2
+
+        if not sparse_arrays:
+            delta_npz.unlink(missing_ok=True)
+            manifest_p.unlink(missing_ok=True)
+            return None
+
+        tmp_npz = inbox_dir / f".kindera_sparse_delta.tmp.{os.getpid()}.npz"
+        np.savez(tmp_npz, **sparse_arrays)
+        tmp_npz.replace(delta_npz)
+
+        meta = {
+            "source": "kindera_online_worker",
+            "base_round": int(getattr(self, "_loaded_hub_round", 0)),
+            "update_count": int(self._update_count),
+            "edited_tensors": edited_names,
+            "delta_l2_norm": round(float(sq_norm ** 0.5), 6),
+            "last_action": str(self._last_action_text),
+            "timestamp_ms": int(time.time() * 1000),
+        }
+        tmp_m = inbox_dir / f".kindera_manifest.tmp.{os.getpid()}.json"
+        tmp_m.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        tmp_m.replace(manifest_p)
+        return meta
+
     def _maybe_hot_reload_hub_checkpoint_unlocked(self) -> bool:
         """Auto-detect and hot-reload newly completed DiLoCo `hub_checkpoint.npz` rounds (or updated `--npz`)."""
         base = getattr(self, "_override_npz", None)
@@ -350,6 +438,7 @@ class BigBabyTalkKinderaEngine:
                 self._update_count = 0
                 self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
                 self._static_tensor_stats = {}
+                self._edit_anchors = {}
                 self._init_fixed_activation_buffers_unlocked()
             return
         prev_mtime = self.pg.mac_mtime
@@ -362,6 +451,7 @@ class BigBabyTalkKinderaEngine:
             self._update_count = 0
             self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
             self._static_tensor_stats = {}
+            self._edit_anchors = {}
             self._init_fixed_activation_buffers_unlocked()
 
     def _capture_probe_unlocked(self, prompt_str: str) -> np.ndarray:
@@ -584,13 +674,15 @@ class BigBabyTalkKinderaEngine:
                 combined.keys(),
                 key=lambda k: (self._classify_tensor_name(k, nl)[0], k),
             )
-            plastic_set = {"out0.Wo", self._w2_key}
+            edit_anchors = getattr(self, "_edit_anchors", None) or {}
+            plastic_set = {"out0.Wo", self._w2_key, *edit_anchors.keys()}
             tensors_out: List[Dict[str, Any]] = []
             for k in ordered_keys:
                 arr = np.asarray(combined[k], dtype=np.float32)
                 _, grp, layer_idx = self._classify_tensor_name(k, nl)
                 is_act = k in live_acts
                 is_plastic = k in plastic_set
+                is_edited = k in edit_anchors
                 if is_act or is_plastic or k not in cache:
                     stats = self._fast_tensor_summary(arr)
                     if not (is_act or is_plastic):
@@ -603,6 +695,8 @@ class BigBabyTalkKinderaEngine:
                     delta_norm = round(float(np.linalg.norm(arr - self._anchor_wo)), 6)
                 elif k == self._w2_key:
                     delta_norm = round(float(np.linalg.norm(arr - self._anchor_w2)), 6)
+                elif k in edit_anchors:
+                    delta_norm = round(float(np.linalg.norm(arr - edit_anchors[k])), 6)
 
                 is_3d = arr.ndim == 3
                 tensors_out.append(
@@ -616,6 +710,7 @@ class BigBabyTalkKinderaEngine:
                         "is_3d_heads": is_3d,
                         "n_heads": int(arr.shape[0]) if is_3d else 0,
                         "has_delta": is_plastic,
+                        "is_edited": is_edited or (delta_norm > 1e-7 and not is_act),
                         "delta_norm": delta_norm,
                         **stats,
                     }
@@ -660,11 +755,14 @@ class BigBabyTalkKinderaEngine:
         src_dict = live_acts if is_act else params
         raw = np.asarray(src_dict[name], dtype=np.float32)
         orig_shape = [int(x) for x in raw.shape]
+        edit_anchors = getattr(self, "_edit_anchors", None) or {}
         if mode == "dw" and not is_act:
             if name == "out0.Wo":
                 arr = raw - self._anchor_wo
             elif name == self._w2_key:
                 arr = raw - self._anchor_w2
+            elif name in edit_anchors:
+                arr = raw - edit_anchors[name]
             else:
                 arr = np.zeros_like(raw, dtype=np.float32)
         else:
@@ -857,10 +955,17 @@ class BigBabyTalkKinderaEngine:
             if reset_weights:
                 self.pg.params[self._w2_key] = np.array(self._anchor_w2, dtype=np.float32, copy=True)
                 self.pg.params["out0.Wo"] = np.array(self._anchor_wo, dtype=np.float32, copy=True)
+                edit_anchors = getattr(self, "_edit_anchors", None) or {}
+                for ek, orig_arr in list(edit_anchors.items()):
+                    if ek in self.pg.params:
+                        self.pg.params[ek] = np.array(orig_arr, dtype=np.float32, copy=True)
+                    self._static_tensor_stats.pop(ek, None)
+                self._edit_anchors = {}
                 self._update_count = 0
                 self._last_reward = 0.0
                 self._last_action_text = "reset to Round-24 anchor"
                 self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
+                self._export_online_diloco_delta_unlocked()
                 self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
                 return dict(self._last_mech)
 
@@ -935,7 +1040,306 @@ class BigBabyTalkKinderaEngine:
             prev_seq = int(self._last_mech.get("seq_tokens", 16))
             new_logits = new_wo @ nf
             self._rebuild_mech_snapshot_unlocked(prev_act, prev_attn, prev_relu, new_logits, prev_seq)
+            self._export_online_diloco_delta_unlocked()
             return dict(self._last_mech)
+
+    def _ensure_editable_param_unlocked(self, t_name: str) -> np.ndarray:
+        """Lazily snapshot checkpoint anchor on first edit and return writable float32 parameter array."""
+        if not hasattr(self, "_edit_anchors") or self._edit_anchors is None:
+            self._edit_anchors = {}
+        if t_name not in ("out0.Wo", self._w2_key) and t_name not in self._edit_anchors:
+            self._edit_anchors[t_name] = np.array(self.pg.params[t_name], dtype=np.float32, copy=True)
+        self._static_tensor_stats.pop(t_name, None)
+        raw = self.pg.params[t_name]
+        if raw.dtype != np.float32 or not raw.flags.writeable:
+            raw = np.array(raw, dtype=np.float32, copy=True)
+            self.pg.params[t_name] = raw
+        return raw
+
+    def _apply_2d_patch_to_tensor_unlocked(
+        self,
+        t_name: str,
+        head: int,
+        r0: int,
+        r1: int,
+        c0: int,
+        c1: int,
+        patch_f32: np.ndarray,
+    ) -> None:
+        """Add `patch_f32` `[r1-r0, c1-c0]` in-place to parameter or live activation tensor `t_name`."""
+        if r1 <= r0 or c1 <= c0:
+            return
+        params = self.pg.params
+        live_acts = getattr(self, "_live_act_tensors", None) or {}
+        if t_name in params:
+            raw = self._ensure_editable_param_unlocked(t_name)
+            if raw.ndim == 2:
+                rr1 = min(int(raw.shape[0]), r1)
+                cc1 = min(int(raw.shape[1]), c1)
+                if rr1 > r0 and cc1 > c0:
+                    raw[r0:rr1, c0:cc1] += patch_f32[: rr1 - r0, : cc1 - c0]
+            elif raw.ndim == 1:
+                cc1 = min(int(raw.shape[0]), c1)
+                if cc1 > c0:
+                    raw[c0:cc1] += patch_f32[0, : cc1 - c0]
+            elif raw.ndim == 3:
+                nh = int(raw.shape[0])
+                if 0 <= head < nh:
+                    rr1 = min(int(raw.shape[1]), r1)
+                    cc1 = min(int(raw.shape[2]), c1)
+                    if rr1 > r0 and cc1 > c0:
+                        raw[head, r0:rr1, c0:cc1] += patch_f32[: rr1 - r0, : cc1 - c0]
+                elif raw.shape[1] > raw.shape[2]:
+                    dk = int(raw.shape[2])
+                    rr1 = min(int(raw.shape[1]), r1)
+                    if rr1 > r0:
+                        h_start = max(0, c0 // dk)
+                        h_end = min(nh, (c1 + dk - 1) // dk)
+                        for h_i in range(h_start, h_end):
+                            hc0 = max(c0, h_i * dk)
+                            hc1 = min(c1, (h_i + 1) * dk)
+                            if hc1 > hc0:
+                                raw[h_i, r0:rr1, hc0 - h_i * dk : hc1 - h_i * dk] += patch_f32[
+                                    : rr1 - r0, hc0 - c0 : hc1 - c0
+                                ]
+                else:
+                    flat2d = raw.reshape(nh * int(raw.shape[1]), int(raw.shape[2]))
+                    rr1 = min(int(flat2d.shape[0]), r1)
+                    cc1 = min(int(flat2d.shape[1]), c1)
+                    if rr1 > r0 and cc1 > c0:
+                        flat2d[r0:rr1, c0:cc1] += patch_f32[: rr1 - r0, : cc1 - c0]
+            return
+
+        if t_name in live_acts:
+            act_arr = live_acts[t_name]
+            if act_arr.ndim == 2:
+                rr1 = min(int(act_arr.shape[0]), r1)
+                cc1 = min(int(act_arr.shape[1]), c1)
+                if rr1 > r0 and cc1 > c0:
+                    act_arr[r0:rr1, c0:cc1] += patch_f32[: rr1 - r0, : cc1 - c0]
+            elif act_arr.ndim == 3:
+                nh = int(act_arr.shape[0])
+                if 0 <= head < nh:
+                    rr1 = min(int(act_arr.shape[1]), r1)
+                    cc1 = min(int(act_arr.shape[2]), c1)
+                    if rr1 > r0 and cc1 > c0:
+                        act_arr[head, r0:rr1, c0:cc1] += patch_f32[: rr1 - r0, : cc1 - c0]
+                else:
+                    flat2d = act_arr.reshape(nh * int(act_arr.shape[1]), int(act_arr.shape[2]))
+                    rr1 = min(int(flat2d.shape[0]), r1)
+                    cc1 = min(int(flat2d.shape[1]), c1)
+                    if rr1 > r0 and cc1 > c0:
+                        flat2d[r0:rr1, c0:cc1] += patch_f32[: rr1 - r0, : cc1 - c0]
+
+            m_act = re.match(r"^act(\d+)\.(ffn|resid)$", t_name)
+            if m_act:
+                b_idx = int(m_act.group(1))
+                kind = m_act.group(2)
+                bias_key = f"ffn{b_idx}.b1" if kind == "ffn" else f"ffn{b_idx}.b2"
+                if bias_key in params:
+                    b_raw = self._ensure_editable_param_unlocked(bias_key)
+                    cc1 = min(int(b_raw.shape[0]), c1)
+                    if cc1 > c0:
+                        b_raw[c0:cc1] += np.mean(patch_f32[:, : cc1 - c0], axis=0).astype(np.float32) * np.float32(0.35)
+            elif t_name == "act0.embed" and "posenc0.P" in params:
+                p_raw = self._ensure_editable_param_unlocked("posenc0.P")
+                rr1 = min(int(p_raw.shape[0]), r1)
+                cc1 = min(int(p_raw.shape[1]), c1)
+                if rr1 > r0 and cc1 > c0:
+                    p_raw[r0:rr1, c0:cc1] += patch_f32[: rr1 - r0, : cc1 - c0] * np.float32(0.25)
+            elif t_name == "act.logits" and "out0.Wo" in params and self._last_nf is not None:
+                nf = np.asarray(self._last_nf, dtype=np.float32)
+                nf_norm2 = float(np.dot(nf, nf)) + 1e-6
+                wo_raw = self._ensure_editable_param_unlocked("out0.Wo")
+                cc1 = min(int(wo_raw.shape[0]), c1)
+                if cc1 > c0:
+                    tok_delta = np.mean(patch_f32[:, : cc1 - c0], axis=0).astype(np.float32)
+                    wo_raw[c0:cc1, :] += np.outer(tok_delta * np.float32(0.25 / nf_norm2), nf).astype(np.float32)
+
+    def paint_weight_strokes(
+        self,
+        name: str,
+        *,
+        plane: str = "axial",
+        coord: int = -1,
+        head: int = -1,
+        polarity: int = 1,
+        radius_r: int = 16,
+        radius_c: int = 16,
+        delta: float = 0.005,
+        falloff: str = "smooth",
+        points: Sequence[Sequence[float]] = (),
+    ) -> Dict[str, Any]:
+        """Apply excitatory (+1) or inhibitory (-1) brush stamps directly onto live tensors across Axial/Coronal/Sagittal MPR."""
+        with self._lock:
+            params = self.pg.params
+            live_acts = getattr(self, "_live_act_tensors", None) or {}
+            if name not in params and name not in live_acts:
+                raise KeyError(f"Unknown tensor: {name}")
+            pts = list(points)[:256]
+            if not pts or abs(delta) < 1e-12:
+                return {"ok": True, "name": name, "stamps": 0, "update_count": int(self._update_count)}
+
+            nl = int(self.pg.spec.NL)
+            _, grp, _ = self._classify_tensor_name(name, nl)
+            base_mat, _, _ = self._extract_2d_layer_matrix_unlocked(name, head=head, mode="w")
+            axial_rows, axial_cols = int(base_mat.shape[0]), int(base_mat.shape[1])
+
+            plane_norm = (plane or "axial").strip().lower()
+            if plane_norm not in ("axial", "coronal", "sagittal"):
+                plane_norm = "axial"
+
+            stackable_groups = {
+                "Wq", "Wk", "Wv", "Wo", "W1", "b1", "W2", "b2",
+                "act_attn", "act_ffn", "act_resid",
+            }
+            is_stackable = grp in stackable_groups and nl > 1
+            if plane_norm == "axial":
+                plane_rows, plane_cols = axial_rows, axial_cols
+            elif is_stackable:
+                plane_rows = nl
+                plane_cols = axial_rows if plane_norm == "coronal" else axial_cols
+            else:
+                n_slabs = 32 if axial_rows >= 64 and (axial_rows % 32 == 0) else 16
+                slab_h = max(1, axial_rows // n_slabs)
+                plane_rows = n_slabs
+                plane_cols = slab_h if plane_norm == "coronal" else axial_cols
+
+            sign = 1.0 if int(polarity) >= 0 else -1.0
+            signed_peak = np.float32(sign * min(2.5, abs(float(delta))))
+            rad_r = max(0, min(1024, int(round(radius_r))))
+            rad_c = max(0, min(2048, int(round(radius_c))))
+            if plane_rows == 1:
+                rad_r = 0
+            hard_mode = (falloff or "").strip().lower() == "hard"
+            inv_rr = 1.0 / float(max(0.5, rad_r + 0.5) ** 2)
+            inv_rc = 1.0 / float(max(0.5, rad_c + 0.5) ** 2)
+
+            prefix = "act" if grp.startswith("act_") else ("attn" if grp in ("Wq", "Wk", "Wv", "Wo") else "ffn")
+            suf = grp[4:] if grp.startswith("act_") else grp
+
+            applied = 0
+            for pt in pts:
+                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                    continue
+                cr = int(round(float(pt[0])))
+                cc = int(round(float(pt[1])))
+                r0 = max(0, cr - rad_r)
+                r1 = min(plane_rows, cr + rad_r + 1)
+                c0 = max(0, cc - rad_c)
+                c1 = min(plane_cols, cc + rad_c + 1)
+                if r1 <= r0 or c1 <= c0:
+                    continue
+
+                if rad_r == 0 and rad_c == 0:
+                    patch = np.full((r1 - r0, c1 - c0), signed_peak, dtype=np.float32)
+                else:
+                    dr = (np.arange(r0, r1, dtype=np.float32) - np.float32(cr))[:, None]
+                    dc = (np.arange(c0, c1, dtype=np.float32) - np.float32(cc))[None, :]
+                    d2 = (dr * dr) * np.float32(inv_rr) + (dc * dc) * np.float32(inv_rc)
+                    if hard_mode:
+                        w = (d2 <= np.float32(1.0)).astype(np.float32)
+                    else:
+                        rem = np.maximum(np.float32(0.0), np.float32(1.0) - d2)
+                        w = rem * rem
+                    patch = w * signed_peak
+
+                if plane_norm == "axial":
+                    self._apply_2d_patch_to_tensor_unlocked(name, head, r0, r1, c0, c1, patch)
+                elif is_stackable:
+                    if plane_norm == "coronal":
+                        col_x = (axial_cols // 2) if coord < 0 else max(0, min(axial_cols - 1, int(coord)))
+                        for z_i in range(r0, r1):
+                            strip = patch[z_i - r0, :][:, None]
+                            self._apply_2d_patch_to_tensor_unlocked(
+                                f"{prefix}{z_i}.{suf}", head, c0, c1, col_x, col_x + 1, strip
+                            )
+                    else:
+                        row_y = (axial_rows // 2) if coord < 0 else max(0, min(axial_rows - 1, int(coord)))
+                        for z_i in range(r0, r1):
+                            strip = patch[z_i - r0, :][None, :]
+                            self._apply_2d_patch_to_tensor_unlocked(
+                                f"{prefix}{z_i}.{suf}", head, row_y, row_y + 1, c0, c1, strip
+                            )
+                else:
+                    n_slabs = 32 if axial_rows >= 64 and (axial_rows % 32 == 0) else 16
+                    slab_h = max(1, axial_rows // n_slabs)
+                    if plane_norm == "coronal":
+                        col_x = (axial_cols // 2) if coord < 0 else max(0, min(axial_cols - 1, int(coord)))
+                        for z_i in range(r0, r1):
+                            ar0 = z_i * slab_h + c0
+                            ar1 = min(axial_rows, z_i * slab_h + c1)
+                            if ar1 > ar0:
+                                strip = patch[z_i - r0, : ar1 - ar0][:, None]
+                                self._apply_2d_patch_to_tensor_unlocked(name, head, ar0, ar1, col_x, col_x + 1, strip)
+                    else:
+                        sub_y = (slab_h // 2) if coord < 0 else max(0, min(slab_h - 1, int(coord)))
+                        for z_i in range(r0, r1):
+                            ar = z_i * slab_h + sub_y
+                            if ar < axial_rows:
+                                strip = patch[z_i - r0, :][None, :]
+                                self._apply_2d_patch_to_tensor_unlocked(name, head, ar, ar + 1, c0, c1, strip)
+                applied += 1
+
+            self._update_count += 1
+            self._last_reward = float(sign)
+            self._last_action_text = f"CT {'+Excite' if sign > 0 else '-Inhibit'} {name}"
+
+            delta_norm = 0.0
+            edit_anchors = getattr(self, "_edit_anchors", None) or {}
+            if name == "out0.Wo":
+                delta_norm = float(np.linalg.norm(self.pg.params["out0.Wo"] - self._anchor_wo))
+            elif name == self._w2_key:
+                delta_norm = float(np.linalg.norm(self.pg.params[self._w2_key] - self._anchor_w2))
+            elif name in edit_anchors and name in self.pg.params:
+                delta_norm = float(np.linalg.norm(self.pg.params[name] - edit_anchors[name]))
+
+            diloco_staged = self._export_online_diloco_delta_unlocked()
+            return {
+                "ok": True,
+                "name": name,
+                "stamps": applied,
+                "update_count": int(self._update_count),
+                "delta_norm": round(delta_norm, 6),
+                "edited_tensors": len(edit_anchors),
+                "diloco_staged": bool(diloco_staged),
+            }
+
+    def revert_edited_weights(self, name: str = "", revert_all: bool = False) -> Dict[str, Any]:
+        """Revert a single CT-edited tensor (or all edited tensors) back to original checkpoint weights."""
+        with self._lock:
+            edit_anchors = getattr(self, "_edit_anchors", None) or {}
+            reverted: List[str] = []
+            if revert_all or not name:
+                self.pg.params[self._w2_key] = np.array(self._anchor_w2, dtype=np.float32, copy=True)
+                self.pg.params["out0.Wo"] = np.array(self._anchor_wo, dtype=np.float32, copy=True)
+                reverted.extend([self._w2_key, "out0.Wo"])
+                for ek, orig_arr in list(edit_anchors.items()):
+                    if ek in self.pg.params:
+                        self.pg.params[ek] = np.array(orig_arr, dtype=np.float32, copy=True)
+                        reverted.append(ek)
+                    self._static_tensor_stats.pop(ek, None)
+                self._edit_anchors = {}
+                self._update_count = 0
+            else:
+                if name == "out0.Wo":
+                    self.pg.params["out0.Wo"] = np.array(self._anchor_wo, dtype=np.float32, copy=True)
+                    reverted.append(name)
+                elif name == self._w2_key:
+                    self.pg.params[self._w2_key] = np.array(self._anchor_w2, dtype=np.float32, copy=True)
+                    reverted.append(name)
+                elif name in edit_anchors and name in self.pg.params:
+                    self.pg.params[name] = np.array(edit_anchors.pop(name), dtype=np.float32, copy=True)
+                    reverted.append(name)
+                self._static_tensor_stats.pop(name, None)
+            self._export_online_diloco_delta_unlocked()
+            self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+            return {
+                "ok": True,
+                "reverted": reverted,
+                "edited_tensors": len(getattr(self, "_edit_anchors", {}) or {}),
+                "update_count": int(self._update_count),
+            }
 
     def health(self) -> Dict[str, Any]:
         with self._lock:
@@ -974,6 +1378,81 @@ class BigBabyTalkKinderaEngine:
                     vec = vec / norm
                 vectors.append([round(float(x), 6) for x in vec])
             return vectors, tot_tok
+
+    def _record_context_snapshot_unlocked(
+        self,
+        *,
+        kind: str,
+        model: str,
+        context_limit: int,
+        tight_kv: int,
+        raw_prompt: str,
+        ctx_ids: Sequence[int],
+        out_ids: Sequence[int],
+        messages: Sequence[Dict[str, Any]],
+        output_text: str,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        max_new_tokens: int = 0,
+        scored_options: Optional[List[Dict[str, Any]]] = None,
+        untrimmed_count: Optional[int] = None,
+    ) -> None:
+        tok = self.pg.tokenizer
+        c_list = [int(x) for x in ctx_ids]
+        o_list = [int(x) for x in out_ids]
+        full_n = int(untrimmed_count) if untrimmed_count is not None else len(c_list)
+        active_txt = tok.decode(c_list) if c_list else ""
+        self._context_seq = int(getattr(self, "_context_seq", 0)) + 1
+        entry: Dict[str, Any] = {
+            "seq_id": self._context_seq,
+            "kind": kind,
+            "timestamp_ms": int(time.time() * 1000),
+            "model": model,
+            "context_limit_tokens": int(context_limit),
+            "context_limit_chars_approx": int(context_limit * 4),
+            "tight_kv_capacity": int(tight_kv),
+            "prompt_tokens": len(c_list),
+            "untrimmed_prompt_tokens": full_n,
+            "truncated_tokens": max(0, full_n - len(c_list)),
+            "output_tokens": len(o_list),
+            "prompt_chars": len(active_txt),
+            "temperature": round(float(temperature), 4),
+            "top_p": round(float(top_p), 4),
+            "max_new_tokens": int(max_new_tokens),
+            "messages": [
+                {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
+                for m in (messages or [])
+            ],
+            "raw_bpe_prompt": raw_prompt,
+            "active_window_text": active_txt,
+            "output_text": output_text,
+            "scored_options": scored_options or [],
+            "prompt_bpe_tokens": [{"id": tid, "text": tok.decode([tid])} for tid in c_list],
+            "output_bpe_tokens": [{"id": tid, "text": tok.decode([tid])} for tid in o_list],
+        }
+        hist = getattr(self, "_context_history", None)
+        if hist is None:
+            hist = []
+            self._context_history = hist
+        hist.append(entry)
+        if len(hist) > 16:
+            del hist[:-16]
+
+    def get_context_inspector(self) -> Dict[str, Any]:
+        with self._lock:
+            hist = list(getattr(self, "_context_history", []) or [])
+            L = int(self.pg.spec.L)
+            return {
+                "ok": True,
+                "model": self._canonical_model_id_unlocked(),
+                "persona": "Biggest-Lily" if self.pg.active_param_count() >= 500_000_000 else self.pg.persona_title(),
+                "total_parameters": int(self.pg.active_param_count()),
+                "context_limit_tokens": L,
+                "context_limit_chars_approx": L * 4,
+                "call_count": int(getattr(self, "_context_seq", len(hist))),
+                "latest": hist[-1] if hist else None,
+                "history": list(reversed(hist)),
+            }
 
     def score_options(
         self,
@@ -1044,6 +1523,32 @@ class BigBabyTalkKinderaEngine:
 
             best_idx = int(np.argmax(np.asarray(scores, dtype=np.float64)))
             self._last_gen_ids = opt_ids[best_idx]
+            ranked_opts = [
+                {
+                    "index": i,
+                    "option": clean_opts[i],
+                    "logprob": round(float(scores[i]), 5),
+                    "tokens": len(opt_ids[i]),
+                    "picked": i == best_idx,
+                }
+                for i in range(len(clean_opts))
+            ]
+            self._record_context_snapshot_unlocked(
+                kind="score_options",
+                model=canonical_model,
+                context_limit=L,
+                tight_kv=L_use,
+                raw_prompt=prompt_text,
+                ctx_ids=p_trim,
+                out_ids=opt_ids[best_idx],
+                messages=[{"role": "user", "content": prompt_text}],
+                output_text=clean_opts[best_idx],
+                temperature=0.0,
+                top_p=1.0,
+                max_new_tokens=max_opt,
+                scored_options=ranked_opts,
+                untrimmed_count=len(p_ids),
+            )
             return {
                 "ok": True,
                 "model": canonical_model,
@@ -1076,7 +1581,8 @@ class BigBabyTalkKinderaEngine:
             if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")):
                 self._capture_probe_unlocked(prompt_str)
             tok = self.pg.tokenizer
-            ctx_ids = tok.encode(prompt_str)[-(L - cap_new - 2) :]
+            all_prompt_ids = tok.encode(prompt_str)
+            ctx_ids = all_prompt_ids[-(L - cap_new - 2) :]
             prompt_tokens = len(ctx_ids)
             tight_seq = min(L, max(64, prompt_tokens + cap_new + 4))
 
@@ -1209,6 +1715,22 @@ class BigBabyTalkKinderaEngine:
                     best_gen_ids = gen_ids
 
             self._last_gen_ids = best_gen_ids
+            self._record_context_snapshot_unlocked(
+                kind="chat_completions",
+                model=canonical_model,
+                context_limit=L,
+                tight_kv=tight_seq,
+                raw_prompt=prompt_str,
+                ctx_ids=ctx_ids,
+                out_ids=best_gen_ids,
+                messages=messages,
+                output_text="".join(best_pieces),
+                temperature=temperature,
+                top_p=top_p,
+                max_new_tokens=cap_new,
+                scored_options=None,
+                untrimmed_count=len(all_prompt_ids),
+            )
             return canonical_model, prompt_tokens, best_pieces
 
 
@@ -1273,6 +1795,9 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 self.wfile.write(raw_bytes)
                 self.wfile.flush()
                 return
+            if route == "/v1/context":
+                self._send_json(200, engine.get_context_inspector())
+                return
             if route.startswith("/v1/mech_interp"):
                 self._send_json(200, engine.get_mech_interp())
                 return
@@ -1303,6 +1828,35 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 body = json.loads(raw.decode("utf-8"))
             except Exception as exc:
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            if self.path.startswith("/v1/weights/paint"):
+                try:
+                    out = engine.paint_weight_strokes(
+                        str(body.get("name", "")).strip(),
+                        plane=str(body.get("plane", "axial")),
+                        coord=int(body.get("coord", -1)),
+                        head=int(body.get("head", -1)),
+                        polarity=int(body.get("polarity", 1)),
+                        radius_r=int(body.get("radius_r", body.get("radius", 16))),
+                        radius_c=int(body.get("radius_c", body.get("radius", 16))),
+                        delta=float(body.get("delta", 0.005)),
+                        falloff=str(body.get("falloff", "smooth")),
+                        points=body.get("points") or [],
+                    )
+                    self._send_json(200, out)
+                except KeyError as exc:
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path.startswith("/v1/weights/revert"):
+                out = engine.revert_edited_weights(
+                    name=str(body.get("name", "")).strip(),
+                    revert_all=bool(body.get("all", False)),
+                )
+                self._send_json(200, out)
                 return
 
             if self.path.startswith("/v1/mech_interp/update"):
