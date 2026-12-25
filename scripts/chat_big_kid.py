@@ -92,6 +92,10 @@ from emergent_inference.corpus_reading_comp import (  # noqa: E402
     READING_DEPTH_BANDS,
     build_corpus_reading_comp_battery,
 )
+from emergent_inference.multiturn_memory_test import (  # noqa: E402
+    evaluate_multiturn_memory_curve,
+    generate_multiturn_memory_probe,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -349,11 +353,12 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /fog      Watch Big-Lily catch an unseen liar in thick fog by remembering Rounds 1..3!")
     print("  /coop     Watch 2-player 3-turn Cooperative Blueprint & Scout Relay (Sam <-> Big-Lily, A15 unseen!)")
     print("  /tom      Gamified 11-Rung Theory of Mind (who are you / who am I / he / it / thinking / I notice you; '/tom all')")
-    print("  /morph    Gamified 9-Rung Gender, Number & Part-of-Speech Tracker ('/morph all', '/morph gender|number|pos')")
+    print("  /morph    Gamified 10-Rung Gender, Number, POS & Grammatical-Subject Tracker ('/morph all', '/morph syntactic')")
     print("  /clue     Gamified 4-Rung Pocket Clue Hidden-Card & Public-Pass Deduction ('/clue', '/clue all')")
     print("  /stack    Gamified 4-Rung LIFO Mental Stack & Nested Subgoal Unwinding ('/stack', '/stack all')")
     print("  /trial    Gamified 4-Rung Courtroom Persuasion & Trial ('/trial', '/trial all', '/trial live' Prosecutor vs Counsel!)")
     print("  /read     Full-Window (1,650-tok) Verbatim Held-Out Corpus Reading Comprehension ('/read', '/read all', '/read early|middle|late')")
+    print("  /memory   Multi-Turn Conversational Recall across k=2..12 intervening turns ('/memory', '/memory curve' 1x vs 2x mentions!)")
     print("  /chess    Watch Animal 4 Whisper Chess (Brain whispers 3.0-bit clue < 5-bit move list -> Big-Lily Hand moves!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
@@ -816,6 +821,51 @@ def run_repl(pg: BigLilyPlayground) -> None:
                 print(
                     f'    [Corpus Ground Truth] "{pr_rd.gold_text}" (same-window trap="{pr_rd.same_window_distractor_trap}") -> '
                     f'{"WIN!" if picked_rd == pr_rd.gold_text else "MISS"}'
+                )
+            continue
+        if line.startswith("/memory"):
+            parts_mm = line.split(maxsplit=1)
+            arg_mm = parts_mm[1].strip().lower() if len(parts_mm) == 2 else ""
+            if arg_mm in ("curve", "all"):
+                lags_mm = (2, 4, 8, 12) if pg.spec.L >= 1024 else (2, 4, 6)
+                print(
+                    f"  [Multi-Turn Conversational Memory Curve | lags={lags_mm} turns x mentions=(1x, 2x) | "
+                    f"Recent-Turn Distractor Trap (25.0% floor)]"
+                )
+                curve = evaluate_multiturn_memory_curve(
+                    lambda prm, cands: score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, prm, cands, max_seq=pg.spec.L
+                    )[1],
+                    lags=lags_mm,
+                    mentions_list=(1, 2),
+                    seeds_per_cell=4,
+                )
+                for m_cnt in (1, 2):
+                    cells_str = " | ".join(
+                        f"lag={lg}: {100.0 * curve['grid'][f'mentions={m_cnt}_lag={lg}']:5.1f}%"
+                        for lg in lags_mm
+                    )
+                    print(f"    told {m_cnt}x early -> {cells_str}  (avg={100.0 * curve['by_mentions'][m_cnt]:5.1f}%)")
+                print(
+                    f"    OVERALL MULTI-TURN RECALL : {100.0 * curve['overall_accuracy']:5.1f}% "
+                    f"across {curve['total_probes']} dialogues (vs. 25.0% floor)"
+                )
+            else:
+                fk_mm = rng.choice(("city", "item", "codeword", "name"))
+                pr_mm = generate_multiturn_memory_probe(
+                    rng.randrange(1, 100_000), lag_turns=6, mentions=2, fact_kind=fk_mm
+                )
+                picked_mm, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_mm.prompt_text, pr_mm.choices, max_seq=pg.spec.L
+                )
+                print(
+                    f"  [Multi-Turn Memory Recall | fact={pr_mm.fact_kind} | lag={pr_mm.lag_turns} turns | "
+                    f"reinforced={pr_mm.mentions}x | ~{pr_mm.prompt_tokens_approx} tok]"
+                )
+                print(f'    [{pg.persona_title()} recalls] "{picked_mm}"')
+                print(
+                    f'    [Early Turn-1 Fact] "{pr_mm.gold_text}" (recent-turn trap="{pr_mm.recent_distractor_trap}") -> '
+                    f'{"WIN!" if picked_mm == pr_mm.gold_text else "MISS"}'
                 )
             continue
         if line == "/demo" and pg.sam_model is not None:

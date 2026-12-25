@@ -56,6 +56,7 @@ MORPH_RUNGS: Tuple[str, ...] = (
     "pos_homograph_disambiguation",
     "pos_derivational_slot",
     "pos_contrastive_role_pair",
+    "syntactic_subject_vs_agent",
 )
 
 MORPH_AXIS_BY_RUNG: Dict[str, str] = {
@@ -68,6 +69,7 @@ MORPH_AXIS_BY_RUNG: Dict[str, str] = {
     "pos_homograph_disambiguation": "part_of_speech",
     "pos_derivational_slot": "part_of_speech",
     "pos_contrastive_role_pair": "part_of_speech",
+    "syntactic_subject_vs_agent": "syntactic_role",
 }
 
 # 1-word morphosyntactic feature whisper channel: 8 words = 3.00 bits (< 6.00-bit world entropy)
@@ -586,16 +588,44 @@ def generate_morphosyntax_probe(
         )
         return MorphosyntaxProbe(rung, axis, f"{adj_f}->{pos}", prompt, gold, choices, trap)
 
-    # rung == "pos_contrastive_role_pair"
-    cbank = HELDOUT_CONTRASTIVE_PAIRS if heldout else TRAIN_CONTRASTIVE_PAIRS
-    word, sent, gold = cbank[seed % len(cbank)]
-    trap = "first noun, second verb" if gold != "first noun, second verb" else "first verb, second noun"
-    choices = _deterministic_shuffle(PAIR_CHOICES_4, rng)
+    if rung == "pos_contrastive_role_pair":
+        cbank = HELDOUT_CONTRASTIVE_PAIRS if heldout else TRAIN_CONTRASTIVE_PAIRS
+        word, sent, gold = cbank[seed % len(cbank)]
+        trap = "first noun, second verb" if gold != "first noun, second verb" else "first verb, second noun"
+        choices = _deterministic_shuffle(PAIR_CHOICES_4, rng)
+        prompt = (
+            f'"In the sentence \'{sent}\', the word \'{word}\' appears twice. What are its two parts of speech in order?" asked James.\n'
+            f'Lily said, "'
+        )
+        return MorphosyntaxProbe(rung, axis, f"{word}_pair", prompt, gold, choices, trap)
+
+    # rung == "syntactic_subject_vs_agent"
+    # Tests grammatical subject identification against BOTH first-noun position bias
+    # (fronted prepositional phrase) AND semantic-agent bias (passive voice).
+    f_pool = HELDOUT_FEMALE_NAMES if heldout else TRAIN_FEMALE_NAMES
+    m_pool = HELDOUT_MALE_NAMES if heldout else TRAIN_MALE_NAMES
+    roles_pool = HELDOUT_GENDER_ROLES if heldout else TRAIN_GENDER_ROLES
+    p_a = f_pool[seed % len(f_pool)]
+    p_b = m_pool[(seed // 2) % len(m_pool)]
+    _, _, grp_np, obj_np = roles_pool[(seed // 3) % len(roles_pool)]
+    if seed % 2 == 0:
+        # Passive voice: grammatical subject is the patient (`obj_np`), NOT the `by`-phrase agent (`p_a`)!
+        sent = f"Yesterday {obj_np} was painted by {p_a} beside {p_b} while {grp_np} watched."
+        gold = obj_np
+        trap = p_a
+        subkind = "passive_grammatical_subject"
+    else:
+        # Fronted prepositional phrase: first noun (`obj_np`) is NOT the grammatical subject (`p_b`)!
+        sent = f"Behind {obj_np} near {grp_np}, {p_b} greeted {p_a} cheerfully."
+        gold = p_b
+        trap = obj_np
+        subkind = "fronted_pp_grammatical_subject"
+    choices = _deterministic_shuffle((p_a, p_b, grp_np, obj_np), rng)
     prompt = (
-        f'"In the sentence \'{sent}\', the word \'{word}\' appears twice. What are its two parts of speech in order?" asked James.\n'
+        f'"Read this sentence carefully: \'{sent}\' Who or what is the grammatical subject of the sentence?" asked James.\n'
         f'Lily said, "'
     )
-    return MorphosyntaxProbe(rung, axis, f"{word}_pair", prompt, gold, choices, trap)
+    return MorphosyntaxProbe(rung, axis, subkind, prompt, gold, choices, trap)
 
 
 def build_morphosyntax_battery(
@@ -621,7 +651,12 @@ def evaluate_all_morphosyntax_rungs(
     """Evaluate a model's candidate log-likelihood scorer across all 9 morphosyntax rungs (`25.0%` floor)."""
     battery = build_morphosyntax_battery(heldout=heldout, seeds_per_rung=seeds_per_rung)
     by_rung: Dict[str, List[bool]] = {r: [] for r in MORPH_RUNGS}
-    by_axis: Dict[str, List[bool]] = {"gender": [], "number": [], "part_of_speech": []}
+    by_axis: Dict[str, List[bool]] = {
+        "gender": [],
+        "number": [],
+        "part_of_speech": [],
+        "syntactic_role": [],
+    }
 
     for pr in battery:
         scores = list(score_fn(pr.prompt_text, pr.choices))
