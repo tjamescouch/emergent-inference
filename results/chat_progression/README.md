@@ -1,12 +1,12 @@
-# Qualitative Chat Progression Across the `bpe.sel` Scaling & Curriculum Lineage (`2.93M` $\rightarrow$ `104.64M` `L = 1024`)
+# Qualitative Chat Progression Across the `bpe.sel` Scaling & Curriculum Lineage (`2.93M` $\rightarrow$ `201.94M` `L = 2048`)
 
-How does conversational coherence actually evolve as a from-scratch Selection Calculus transformer ([`src/models/bpe.sel`](https://github.com/tjamescouch/bigbabytalk/blob/main/src/models/bpe.sel)) grows from an early `2.93M` TinyStories babbler into persistent `23.01M` `Lily` and `104.64M` distributed `Big-Lily` (`L = 1024`)?
+How does conversational coherence actually evolve as a from-scratch Selection Calculus transformer ([`src/models/bpe.sel`](https://github.com/tjamescouch/bigbabytalk/blob/main/src/models/bpe.sel)) grows from an early `2.93M` TinyStories babbler into persistent `23.01M` `Lily`, `104.64M` distributed `Big-Lily` (`L = 1024`), and **`201.94M` `Bigger-Lily` (`NL = 20, L = 2048`)**?
 
-To rule out cherry-picking, Section 1 runs **one identical five-prompt battery under deterministic greedy decoding (`temperature = 0.0`, zero system prompt)** across all six milestone `.npz` checkpoints on disk. Section 2 pairs that controlled sweep with **verbatim multi-turn live REPL transcripts** captured during interactive testing, showing both the emergent conversational leaps and the exact failure modes that drove our curriculum and turn-syntax upgrades.
+To rule out cherry-picking, Section 1 runs **one identical five-prompt battery under deterministic greedy decoding (`temperature = 0.0`, zero system prompt)** across all seven milestone `.npz` checkpoints on disk. Section 2 pairs that controlled sweep with **verbatim multi-turn live REPL and `Kindera` transcripts** captured during interactive testing, showing both the emergent conversational leaps and the exact failure modes that drove our curriculum, turn-syntax, and hole-patching upgrades.
 
 ---
 
-## 1. Controlled Greedy (`T = 0.0`) Progression Across Six Checkpoints (`Zero System Prompt`)
+## 1. Controlled Greedy (`T = 0.0`) Progression Across Seven Checkpoints (`Zero System Prompt`)
 
 Every row below feeds the exact same byte-BPE token prefix (`"..." asked James.\n"`) with no persona header:
 
@@ -18,6 +18,7 @@ Every row below feeds the exact same byte-BPE token prefix (`"..." asked James.\
 | **4. `lily_unified.npz`** *(weight-baked ID + Menagerie games)* | `23.01M`, `L = 128` | **`"My name is Lily."`** | **`"No, I am Lily! Sam is my friend."`** | `"Let's count baskets with Sam and follow secret maps!"` *(game-template fixation)* | `"I am Lily."` *(over-fires ID)* | `"Yes! Sam and I love counting puzzles and secret maps."` |
 | **5. `Big-Lily` DiLoCo R1** *(`4.53x` upscale + Metal/CUDA/CPU sync)* | `104.18M`, `L = 512` | **`"My name is Lily."`** | **`"No, I am not Sam! Sam is my friend."`** | **`"Let's go to the park and have fun!"`** | `"A lantern, it is a special kind of weeds,"` *(copula frame emerges)* | **`"We can build a big tower with the lantern,"`** *(binds prior-turn object)* |
 | **6. `Big-Lily` DiLoCo R3** *(`L = 1024` + Round 1 of 6-subject schoolhouse)* | `104.64M`, `L = 1024` | **`"My name is Lily."`** | **`"No, I am Lily! Sam is my friend!"`** | **`"Yes, that sounds fun!"`** | `"A lantern is a thing that flies to the top shelf in the kitchen."` *(definitional `"is a..."` + room memory mid-wiring)* | **`"Let's build a fort!"`** |
+| **7. `Bigger-Lily` DiLoCo R24** *(`NL = 20, L = 2048` + modern CC0 plays + ToM/Stack)* | **`201.94M`, `L = 2048`** | **`"My name is Lily."`** | **`"No, I am Lily, and I am Lily!"`** | **`"Let's try a science puzzle, a map question, or a math riddle next."`** | `"A lantern, a wooden flute for pulling heavy carts across roads."` | **`"That sounds fun! I'm going to make a castle with the wooden blocks!"`** *(explicitly binds prior-turn `wooden blocks`)* |
 
 ### Five Qualitative Regime Shifts Visible Above
 
@@ -146,3 +147,42 @@ Big-Lily [Mac-High L=1024] > You are right! You are very smart and kind!
 You (to Big-Lily [Mac-High 104.6M L=1024]) > thank you!
 Big-Lily [Mac-High L=1024] > You're welcome! I'm glad we can be friends.
 ```
+
+### Milestone F — Live 9-Turn `Kindera` Session with `Bigger-Lily` (`201.94M`, `L = 2048`, `0` Cloud APIs, `0` Summaries) & Pinpointing the Interlocutor-Name Hole
+
+Connecting Round-24 `Bigger-Lily` (`201,940,480` weights, `0.36856` strided tail nats/char, **`81.8%` 11-rung Theory of Mind**) to the local summary-free [`Kindera`](https://github.com/tjamescouch/kindera) harness (`127.0.0.1:8421`, stripping `role == "system"` headers so she runs purely in native-BPE turns alongside her local 3D VRM avatar) yielded nine turns of fluid multi-turn topic progression (`garden -> water the plants -> sailing a bark boat -> defining a bark boat`) and rock-solid self-identity (`"My name is Lily!"`), while surfacing one crisp curriculum bug at Turns 8–9:
+
+```text
+$ node kindera/dist/main.js --new -i
+kindera 0.1.0 — bigger-lily-202m (bigbabytalk)
+
+you > hi
+Hi James! My name is Lily. What would you like to talk about today?
+
+you > you
+What do you want to do together in the garden?
+
+you > water the plants!
+Let's try sailing a bark boat on the pond!
+
+you > what is a bark boat?
+A bark boat floats on the water.
+
+you > you are cool
+Yes-who am I?
+
+you > interesting
+Do you know my name?
+
+you > Lily
+My name is Lily!
+
+you > My name is James
+Your name is Maya!
+
+you > No it's James
+Yes! Your name is Maya, and my friend Lily!
+```
+
+**Causal diagnosis & hole-patching closure (`Animal 22`):** Notice two simultaneous facts in that transcript. First, blending `43` modern CC0 prose plays completely eliminated the earlier pre-quote `"No, that SEL is not right"` prefix leak, letting `Bigger-Lily` propose `"sailing a bark boat on the pond!"` and immediately answer `"what is a bark boat?"` with `"A bark boat floats on the water."`. Second, why did `"My name is James"` trigger `"Your name is Maya!"`? Because `Bigger-Lily`'s `Rounds 9–24` worktree branched right before `Faker` proper-noun randomization replaced four static visitor-introduction templates (`"My name is Maya!" said James.`) in `procedural_subjects.py`. Formalizing that exact failure mode as Rung 1 (`dyadic_name_under_correction`) of [`emergent_inference/hole_patching_games.py`](../../emergent_inference/hole_patching_games.py) (`/holes all`) reproduced the `50.0%` `"Maya"` trap quantitatively and paired directly with the new randomized `dyadic_name_under_correction` and `belief_revision_retraction` schoolhouse episodes.
+

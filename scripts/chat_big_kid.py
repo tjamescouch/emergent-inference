@@ -96,6 +96,18 @@ from emergent_inference.multiturn_memory_test import (  # noqa: E402
     evaluate_multiturn_memory_curve,
     generate_multiturn_memory_probe,
 )
+from emergent_inference.charades_navigation_game import (  # noqa: E402
+    CHARADES_NAV_RUNGS,
+    build_charades_navigation_battery,
+    compute_signed_navigation_points,
+    evaluate_charades_navigation_battery,
+    generate_live_charades_expedition,
+)
+from emergent_inference.hole_patching_games import (  # noqa: E402
+    HOLE_PATCH_RUNGS,
+    build_hole_patching_battery,
+    evaluate_hole_patching_battery,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -866,6 +878,112 @@ def run_repl(pg: BigLilyPlayground) -> None:
                 print(
                     f'    [Early Turn-1 Fact] "{pr_mm.gold_text}" (recent-turn trap="{pr_mm.recent_distractor_trap}") -> '
                     f'{"WIN!" if picked_mm == pr_mm.gold_text else "MISS"}'
+                )
+            continue
+        if line.startswith("/charades"):
+            parts_ch = line.split(maxsplit=1)
+            arg_ch = parts_ch[1].strip().lower() if len(parts_ch) == 2 else ""
+            ch_battery = build_charades_navigation_battery(seeds_per_rung=4, heldout=True)
+            if arg_ch == "all":
+                res_ch = evaluate_charades_navigation_battery(
+                    lambda prm, cands: score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, prm, cands, max_seq=512
+                    )[1],
+                    seeds_per_rung=4,
+                    heldout=True,
+                )
+                print(
+                    "  [Animal 21: 2-Player Taboo Charades & Signed-Point World Navigation | "
+                    f"{res_ch['total_probes']} Unseen A15 Probes (+10 / -10 pts)]"
+                )
+                for r_ch in CHARADES_NAV_RUNGS:
+                    acc_r = 100.0 * float(res_ch["by_rung"][r_ch])
+                    pts_r = int(res_ch["points_by_rung"][r_ch])
+                    print(f"    rung={r_ch:<30}: {acc_r:5.1f}%  (net points={pts_r:+d} / +40)")
+                print(
+                    f"    OVERALL CHARADES NAVIGATION : {res_ch['hits']}/{res_ch['total_probes']} "
+                    f"({100.0 * float(res_ch['overall_accuracy']):5.1f}% vs. 25.0% floor) | "
+                    f"SCORE = {int(res_ch['total_points']):+d} / +{res_ch['max_possible_points']} pts "
+                    f"(random = {int(res_ch['random_expected_points']):+d} pts)"
+                )
+            elif arg_ch == "live":
+                expedition = generate_live_charades_expedition(rng.randrange(1, 100_000), rounds=3, heldout=True)
+                running_pts = 0
+                print(
+                    f"  [Animal 21: LIVE 2-PLAYER TABOO CHARADES EXPEDITION | {expedition[0].city} | "
+                    f"Director={expedition[0].director.name} -> Navigator={pg.persona_title()}]"
+                )
+                for rd in expedition:
+                    p_live = (
+                        f'"In {rd.city} (score={running_pts:+d} pts; +10 if you follow my clue, -10 if you miss), '
+                        f'Director {rd.director.name} clues without naming the secret room: \'{rd.director_clue}\' '
+                        f'Where do you go?" asked James.\nLily said, "'
+                    )
+                    picked_mv, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, p_live, rd.choices, max_seq=512
+                    )
+                    ok_mv = picked_mv == rd.gold_action
+                    delta_pts = compute_signed_navigation_points(ok_mv)
+                    running_pts += delta_pts
+                    print(
+                        f"    Round {rd.round_index}: Director clues \"{rd.director_clue}\" -> "
+                        f"{pg.persona_title()} picks \"{picked_mv}\" "
+                        f"({'GAIN +10' if ok_mv else f'LOSE -10 (gold={rd.gold_action})'}) | Score={running_pts:+d} pts"
+                    )
+            else:
+                pool_ch = [p for p in ch_battery if arg_ch and arg_ch in p.rung] or list(ch_battery)
+                pr_ch = rng.choice(pool_ch)
+                picked_ch, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_ch.prompt_text, pr_ch.choices, max_seq=512
+                )
+                ok_ch = picked_ch == pr_ch.gold_text
+                delta_ch = compute_signed_navigation_points(ok_ch)
+                print(
+                    f"  [Animal 21: 2-Player Taboo Charades Navigation | Rung={pr_ch.rung} ({pr_ch.subkind}) | Unseen A15]"
+                )
+                print(f'    [{pg.persona_title()} moves] "{picked_ch}" ({delta_ch:+d} points)')
+                print(
+                    f'    [Compliant Target] "{pr_ch.gold_text}" (+10 pts) | '
+                    f'[Trap] "{pr_ch.salience_or_violation_trap}" (-10 pts) -> '
+                    f'{"WIN (+10 pts)!" if ok_ch else "PENALTY (-10 pts)"}'
+                )
+            continue
+        if line.startswith("/holes"):
+            parts_hl = line.split(maxsplit=1)
+            arg_hl = parts_hl[1].strip().lower() if len(parts_hl) == 2 else ""
+            hl_battery = build_hole_patching_battery(seeds_per_rung=4)
+            if arg_hl == "all":
+                res_hl = evaluate_hole_patching_battery(
+                    lambda prm, cands: score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, prm, cands, max_seq=min(pg.spec.L, 1024)
+                    )[1],
+                    seeds_per_rung=4,
+                )
+                print(
+                    f"  [Animal 22: Live Blind-Spot & Hole-Patching Battery | "
+                    f"{res_hl['total_probes']} Adversarial Probes (25.0% floor)]"
+                )
+                for r_hl in HOLE_PATCH_RUNGS:
+                    acc_h = 100.0 * float(res_hl["by_rung"][r_hl])
+                    trap_h = 100.0 * float(res_hl["bug_trap_by_rung"][r_hl])
+                    print(f"    hole={r_hl:<32}: {acc_h:5.1f}%  (bug-trap hit rate={trap_h:4.1f}%)")
+                print(
+                    f"    OVERALL HOLE-PATCH SCORE : {res_hl['hits']}/{res_hl['total_probes']} "
+                    f"({100.0 * float(res_hl['overall_accuracy']):5.1f}% vs. 25.0% floor) | "
+                    f"Open holes (<75%): {res_hl['open_holes_below_75pct'] or 'NONE'}"
+                )
+            else:
+                pool_hl = [p for p in hl_battery if arg_hl and arg_hl in p.rung] or list(hl_battery)
+                pr_hl = rng.choice(pool_hl)
+                picked_hl, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_hl.prompt_text, pr_hl.choices, max_seq=min(pg.spec.L, 1024)
+                )
+                ok_hl = picked_hl == pr_hl.gold_text
+                print(f"  [Animal 22: Hole-Patching Diagnostic | Rung={pr_hl.rung} | Target={pr_hl.hole_targeted}]")
+                print(f'    [{pg.persona_title()} answers] "{picked_hl}"')
+                print(
+                    f'    [Patched Truth] "{pr_hl.gold_text}" | [Bug Trap] "{pr_hl.observed_bug_trap}" -> '
+                    f'{"PATCHED!" if ok_hl else "OPEN HOLE"}'
                 )
             continue
         if line == "/demo" and pg.sam_model is not None:
