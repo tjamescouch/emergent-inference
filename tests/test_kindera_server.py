@@ -114,6 +114,33 @@ class TestKinderaServerFormatting(unittest.TestCase):
         self.assertEqual(snap_reset["update_count"], 0)
         self.assertEqual(snap_reset["delta_w_frobenius"], 0.0)
 
+        # Full-resolution CT-scanner weight catalog & float32 slice extraction
+        cat = eng.get_weights_catalog()
+        self.assertTrue(cat["ok"])
+        self.assertEqual(cat["total_tensors"], len(params))
+        self.assertEqual(cat["layers"], nl)
+
+        # 1:1 full-resolution 2D matrix slice
+        raw_w2, meta_w2 = eng.get_weight_slice_bytes("ffn1.W2", stride=1, mode="w")
+        self.assertEqual(meta_w2["rows"], dm)
+        self.assertEqual(meta_w2["cols"], d_ff)
+        arr_w2 = np.frombuffer(raw_w2, dtype="<f4").reshape(dm, d_ff)
+        np.testing.assert_allclose(arr_w2, params["ffn1.W2"], rtol=0, atol=0)
+
+        # Single attention head slice `[dk, dm]` vs all-heads mosaic `[nh*dk, dm]`
+        raw_h2, meta_h2 = eng.get_weight_slice_bytes("attn0.Wq", head=2, stride=1, mode="w")
+        self.assertEqual(meta_h2["rows"], dk)
+        self.assertEqual(meta_h2["cols"], dm)
+        arr_h2 = np.frombuffer(raw_h2, dtype="<f4").reshape(dk, dm)
+        np.testing.assert_allclose(arr_h2, params["attn0.Wq"][2], rtol=0, atol=0)
+
+        # Live ΔW slice after reward update
+        eng.apply_reward_weight_update(reward=8.0, action_text="Accept", lr=5e-4)
+        raw_dw, meta_dw = eng.get_weight_slice_bytes("ffn1.W2", stride=1, mode="dw")
+        self.assertEqual(meta_dw["mode"], "dw")
+        self.assertGreater(meta_dw["l2_norm"], 0.0)
+        self.assertEqual(len(raw_dw), dm * d_ff * 4)
+
 
 if __name__ == "__main__":
     unittest.main()
