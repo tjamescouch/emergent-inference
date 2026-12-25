@@ -74,6 +74,10 @@ from emergent_inference.morphosyntax_games import (  # noqa: E402
     MORPH_RUNGS,
     build_morphosyntax_battery,
 )
+from emergent_inference.clue_game import (  # noqa: E402
+    CLUE_RUNGS,
+    build_clue_battery,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -319,6 +323,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /coop     Watch 2-player 3-turn Cooperative Blueprint & Scout Relay (Sam <-> Big-Lily, A15 unseen!)")
     print("  /tom      Gamified 11-Rung Theory of Mind (who are you / who am I / he / it / thinking / I notice you; '/tom all')")
     print("  /morph    Gamified 9-Rung Gender, Number & Part-of-Speech Tracker ('/morph all', '/morph gender|number|pos')")
+    print("  /clue     Gamified 4-Rung Pocket Clue Hidden-Card & Public-Pass Deduction ('/clue', '/clue all')")
     print("  /chess    Watch Animal 4 Whisper Chess (Brain whispers 3.0-bit clue < 5-bit move list -> Big-Lily Hand moves!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
@@ -587,6 +592,44 @@ def run_repl(pg: BigLilyPlayground) -> None:
                 print(
                     f'    [Oracle Grammar] "{pr_m.gold_text}" (trap="{pr_m.recency_or_lookup_trap}") -> '
                     f'{"WIN!" if picked_m == pr_m.gold_text else "MISS"}'
+                )
+            continue
+        if line.startswith("/clue"):
+            parts_cl = line.split(maxsplit=1)
+            arg_cl = parts_cl[1].strip().lower() if len(parts_cl) == 2 else ""
+            cl_battery = build_clue_battery(heldout=True, seeds_per_rung=4)
+            if arg_cl == "all":
+                print(
+                    f"  [Animal 17: {len(CLUE_RUNGS)}-Rung Pocket Clue Deduction Battery | "
+                    f"{len(cl_battery)} Unseen A15 Probes (25.0% floor)]"
+                )
+                by_cl: Dict[str, List[bool]] = {}
+                for pr_cl in cl_battery:
+                    picked_cl, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, pr_cl.prompt_text, pr_cl.choices, max_seq=384
+                    )
+                    by_cl.setdefault(pr_cl.rung, []).append(picked_cl == pr_cl.gold_text)
+                tot_cl = sum(sum(v) for v in by_cl.values())
+                for r_cl in CLUE_RUNGS:
+                    vals_cl = by_cl.get(r_cl, [])
+                    print(f"    {r_cl:<30}: {sum(vals_cl)}/{len(vals_cl)} ({100.0 * sum(vals_cl) / max(1, len(vals_cl)):5.1f}%)")
+                print(
+                    f"    OVERALL {len(CLUE_RUNGS)}-RUNG POCKET CLUE     : {tot_cl}/{len(cl_battery)} "
+                    f"({100.0 * tot_cl / len(cl_battery):5.1f}% vs. 25.0% floor)"
+                )
+            else:
+                pool_cl = [p for p in cl_battery if arg_cl and arg_cl in p.rung] or list(cl_battery)
+                pr_cl = rng.choice(pool_cl)
+                picked_cl, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_cl.prompt_text, pr_cl.choices, max_seq=384
+                )
+                print(f"  [Animal 17: Pocket Clue | Rung={pr_cl.rung} ({pr_cl.subkind}) | Unseen A15 Deck]")
+                for pln in pr_cl.prompt_text.splitlines()[:-1]:
+                    print("   ", pln)
+                print(f'    [{pg.persona_title()} accuses] "{picked_cl}"')
+                print(
+                    f'    [Mystery Envelope] "{pr_cl.gold_text}" (trap="{pr_cl.recency_or_surface_trap}") -> '
+                    f'{"WIN!" if picked_cl == pr_cl.gold_text else "MISS"}'
                 )
             continue
         if line == "/demo" and pg.sam_model is not None:
