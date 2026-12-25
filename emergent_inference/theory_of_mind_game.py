@@ -46,6 +46,10 @@ TOM_ROLES: Tuple[str, ...] = (
     "what_are_you_thinking",
     "what_am_i_thinking",
     "i_notice_you",
+    "recursive_belief",
+    "hidden_motive",
+    "counterfactual_empathy",
+    "metacognitive_confidence",
 )
 
 # Epistemic whisper channel: 1 word from 4 = 2.00 bits (strictly < 6.00-bit state entropy, zero container words!)
@@ -111,6 +115,126 @@ BEHAVIORAL_TELLS: Tuple[Tuple[str, str, str, Tuple[str, str, str]], ...] = (
             "I notice you want to take a nap in the cellar",
             "My name is Sam and I have a frog",
             "You are thinking about watering the roses",
+        ),
+    ),
+)
+
+# Purely non-spatial propositional topics for Recursive Belief Chains (zero rooms, zero containers!)
+TRAIN_PROPOSITIONS: Tuple[Tuple[str, str, str], ...] = (
+    ("the choir song", "Morning Bell", "River Waltz"),
+    ("the secret password", "Starlight", "Pinecone"),
+    ("tomorrow's lesson", "fractions", "poetry"),
+    ("the birthday flavor", "lemon cake", "berry tart"),
+)
+HELDOUT_PROPOSITIONS: Tuple[Tuple[str, str, str], ...] = (
+    ("the play's title", "Silver Lantern", "Winter Flute"),
+    ("the club motto", "Kind Words", "Brave Hearts"),
+    ("the riddle answer", "an echo", "a shadow"),
+    ("the team name", "Swift Owls", "Quiet Foxes"),
+)
+
+# Purely text-based Hidden-Motive / Pragmatic Social Deduction scenarios (polite white lies, bluffing, surprise-keeping)
+HELDOUT_HIDDEN_MOTIVES: Tuple[Tuple[str, str, Tuple[str, str, str]], ...] = (
+    (
+        '"{m} tasted {f}\'s homemade soup, winced when {f} turned away because it had way too much salt, '
+        'and then smiled and said, \'Thank you for cooking, {f}!\'" said James.\n'
+        '"What did {m} really think of the soup, and why did he say thank you?" asked James.\n'
+        'Lily said, "',
+        "{m} actually thought the soup was too salty, and he thanked {f} politely so he wouldn't hurt her feelings.",
+        (
+            "{m} thought the soup tasted delicious and wanted extra salt.",
+            "{m} forgot who cooked the soup and thought his name was {f}.",
+            "{f} hated the soup and threw it away.",
+        ),
+    ),
+    (
+        '"{f} had wrapped a surprise poem for {m}, so when {m} asked why she had ink on her fingers, '
+        '{f} casually said, \'Oh, I was just copying my spelling list.\'" said James.\n'
+        '"Why didn\'t {f} tell {m} about the poem right then?" asked James.\n'
+        'Lily said, "',
+        "{f} withheld the truth to protect the surprise poem so {m} wouldn't find out early.",
+        (
+            "{f} had never written a poem and hated {m}.",
+            "{m} had ink on his fingers from copying {f}'s spelling list.",
+            "{f} forgot how to read or write.",
+        ),
+    ),
+    (
+        '"In their card guessing game, {m} held the lowest card in the deck, grinned boldly, and said, '
+        '\'You will never beat my hand!\'" said James.\n'
+        '"What is {m} doing with his words?" asked James.\n'
+        'Lily said, "',
+        "{m} is bluffing—he knows his card is weak, and he is pretending to be confident so his opponent folds.",
+        (
+            "{m} truly believes the lowest card is the highest card in the rules.",
+            "{m} is explaining Selection Calculus compiler dimensions.",
+            "{m} wants everyone to see his low card immediately.",
+        ),
+    ),
+    (
+        '"After losing the spelling bee on the very last word, {f} clapped for the winner and said softly, '
+        '\'I\'m fine, really,\' while blinking back tears." said James.\n'
+        '"What is {f} actually feeling underneath her words?" asked James.\n'
+        'Lily said, "',
+        "{f} is actually feeling disappointed and sad about losing, even though she is being a gracious sport.",
+        (
+            "{f} feels thrilled that she misspelled the word on purpose.",
+            "{f} does not care about spelling at all and feels sleepy.",
+            "{f} thinks she won first prize.",
+        ),
+    ),
+)
+
+# Purely text-based Counterfactual Perspective Swaps
+HELDOUT_COUNTERFACTUALS: Tuple[Tuple[str, str, Tuple[str, str, str]], ...] = (
+    (
+        '"{f} promised to save half of her story notebook for {m}, and she kept her promise, so {m} trusted her." said James.\n'
+        '"If {f} had filled every page herself and broken her promise instead, how would {m} feel toward {f}?" asked James.\n'
+        'Lily said, "',
+        "If {f} had broken her promise, {m} would feel let down and would trust her less next time.",
+        (
+            "If {f} had broken her promise, {m} would trust her even more than before.",
+            "{f} actually broke her promise and {m} was angry.",
+            "{m} would forget his own name.",
+        ),
+    ),
+    (
+        '"{m} Interrupting {f} every time she spoke made {f} stop sharing her ideas." said James.\n'
+        '"Counterfactually, if {m} had listened patiently until {f} finished, what would {f} likely have done?" asked James.\n'
+        'Lily said, "',
+        "If {m} had listened patiently, {f} would have felt respected and kept sharing her ideas.",
+        (
+            "If {m} had listened patiently, {f} would have been even angrier at him.",
+            "{m} actually listened patiently the whole time.",
+            "{f} never had any ideas to share.",
+        ),
+    ),
+)
+
+# Purely text-based Meta-Cognitive Confidence & Epistemic Calibration (knowing when evidence suffices vs. underdetermines!)
+HELDOUT_METACOGNITIVE: Tuple[Tuple[str, str, Tuple[str, str, str]], ...] = (
+    (
+        '"Listen to these two clues: Either {m} or {f} wrote the riddle. And whoever wrote the riddle loves rhymes—'
+        'but both {m} and {f} love rhymes!" said James.\n'
+        '"Can you be certain who wrote the riddle yet, and why?" asked James.\n'
+        'Lily said, "',
+        "No, I cannot be certain yet—both {m} and {f} fit the clue, so I need one more discriminating fact.",
+        (
+            "Yes, I am one hundred percent certain {m} wrote it because he loves rhymes.",
+            "Yes, I am one hundred percent certain {f} wrote it because she loves rhymes.",
+            "Neither of them loves rhymes.",
+        ),
+    ),
+    (
+        '"Listen to these two clues: Either {m} or {f} sang the solo. Whoever sang the solo knows all three verses, '
+        'and {m} only learned the first verse while {f} knows all three." said James.\n'
+        '"Can you be certain who sang the solo, and why?" asked James.\n'
+        'Lily said, "',
+        "Yes, I can be certain {f} sang the solo, because the second clue rules out {m}.",
+        (
+            "No, it is still a fifty-fifty guess between {m} and {f}.",
+            "Yes, I am certain {m} sang the solo because he only knows one verse.",
+            "Nobody learned any verses of the song.",
         ),
     ),
 )
@@ -491,5 +615,76 @@ def build_seven_rung_tom_battery(*, heldout: bool = True, seeds_per_role: int = 
                 ),
                 "'I notice you...' flips Lily's private action into mutually acknowledged common knowledge.",
             )
+
+        # 8. recursive_belief (Purely non-spatial 2nd/3rd-order propositional belief chain: A thinks B thinks p!)
+        props = HELDOUT_PROPOSITIONS if heldout else TRAIN_PROPOSITIONS
+        topic_lbl, old_val, new_val = props[k % len(props)]
+        if k % 2 == 0:
+            # Uninformed 2nd-order chain: male knows female wasn't told about the change
+            _pack(
+                "recursive_belief",
+                "second_order_outdated",
+                f'"At noon everyone agreed {topic_lbl} would be \'{old_val}\'. Later, {male} and I changed {topic_lbl} to \'{new_val}\', '
+                f'and {male} knows nobody has told {female} yet." said James.\n'
+                f'"What does {male} think {female} believes {topic_lbl} is?" asked James.\n'
+                f'Lily said, "',
+                f"{male} thinks {female} still believes {topic_lbl} is '{old_val}', because he knows she hasn't been told about '{new_val}'.",
+                (
+                    f"{male} thinks {female} already knows {topic_lbl} is '{new_val}'.",
+                    f"{male} believes {topic_lbl} is still '{old_val}'.",
+                    f"{female} changed {topic_lbl} to '{new_val}' herself.",
+                ),
+                "Non-spatial 2nd-order recursive belief B_male(B_female(old_val)) != B_male(new_val).",
+            )
+        else:
+            # Informed 2nd-order chain: male heard James tell female the update!
+            _pack(
+                "recursive_belief",
+                "second_order_updated",
+                f'"First {topic_lbl} was \'{old_val}\'. Then right while {male} was listening on the call, I told {female} '
+                f'that we changed {topic_lbl} to \'{new_val}\', and {female} repeated \'{new_val}\' back." said James.\n'
+                f'"What does {male} think {female} believes {topic_lbl} is now?" asked James.\n'
+                f'Lily said, "',
+                f"{male} thinks {female} believes {topic_lbl} is '{new_val}', because he heard her confirm the update.",
+                (
+                    f"{male} thinks {female} still believes {topic_lbl} is '{old_val}'.",
+                    f"{male} does not know what {topic_lbl} is.",
+                    f"Nobody ever chose '{new_val}'.",
+                ),
+                "Non-spatial 2nd-order common-knowledge update B_male(B_female(new_val)).",
+            )
+
+        # 9. hidden_motive (Purely text-based pragmatic deduction: white lies, bluffing, protecting a surprise, masking sadness)
+        hm_prompt_t, hm_gold_t, hm_dist_t = HELDOUT_HIDDEN_MOTIVES[k % len(HELDOUT_HIDDEN_MOTIVES)]
+        _pack(
+            "hidden_motive",
+            f"pragmatic_motive_{k}",
+            hm_prompt_t.format(m=male, f=female),
+            hm_gold_t.format(m=male, f=female),
+            tuple(d.format(m=male, f=female) for d in hm_dist_t),
+            "Non-spatial hidden motive & pragmatic gap between literal utterance and private valuation.",
+        )
+
+        # 10. counterfactual_empathy (Purely text-based social counterfactual perspective swap)
+        cf_prompt_t, cf_gold_t, cf_dist_t = HELDOUT_COUNTERFACTUALS[k % len(HELDOUT_COUNTERFACTUALS)]
+        _pack(
+            "counterfactual_empathy",
+            f"social_counterfactual_{k % 2}",
+            cf_prompt_t.format(m=male, f=female),
+            cf_gold_t.format(m=male, f=female),
+            tuple(d.format(m=male, f=female) for d in cf_dist_t),
+            "Non-spatial counterfactual perspective & emotional consequence attribution.",
+        )
+
+        # 11. metacognitive_confidence (Epistemic calibration: knowing whether evidence uniquely determines vs. underdetermines!)
+        mc_prompt_t, mc_gold_t, mc_dist_t = HELDOUT_METACOGNITIVE[k % len(HELDOUT_METACOGNITIVE)]
+        _pack(
+            "metacognitive_confidence",
+            "underdetermined" if k % 2 == 0 else "uniquely_determined",
+            mc_prompt_t.format(m=male, f=female),
+            mc_gold_t.format(m=male, f=female),
+            tuple(d.format(m=male, f=female) for d in mc_dist_t),
+            "Meta-cognitive calibration: distinguishing insufficient evidence from decisive elimination.",
+        )
 
     return tuple(out)

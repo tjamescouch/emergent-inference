@@ -22,9 +22,11 @@ def test_animal15_epistemic_signalling_passes_all_four_menagerie_gates() -> None
 
 def test_seven_rung_tom_battery_covers_all_deictic_and_epistemic_roles() -> None:
     probes = build_seven_rung_tom_battery(heldout=True, seeds_per_role=4)
-    assert len(probes) == 7 * 4
+    assert len(probes) == 11 * 4
     roles_found = {p.role for p in probes}
     assert roles_found == set(TOM_ROLES)
+    for r in ("recursive_belief", "hidden_motive", "counterfactual_empathy", "metacognitive_confidence"):
+        assert r in roles_found
     for p in probes:
         assert len(set(p.choices)) == 4
         assert p.choices[p.gold_index] == p.gold_text
