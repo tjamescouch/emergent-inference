@@ -61,6 +61,11 @@ from emergent_inference.cooperative_quest import (  # noqa: E402
     generate_cooperative_quest_episode,
     score_cooperative_quest_outcome,
 )
+from emergent_inference.whisper_chess import (  # noqa: E402
+    CHESS_WHISPER_VOCAB_8,
+    generate_whisper_chess_episode,
+    score_options_shared_prefix_kv,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -285,6 +290,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /dialect  Watch Big-Lily learn a fresh 4-word village dialect live in-context (Rounds 1..5)")
     print("  /fog      Watch Big-Lily catch an unseen liar in thick fog by remembering Rounds 1..3!")
     print("  /coop     Watch 2-player 3-turn Cooperative Blueprint & Scout Relay (Sam <-> Big-Lily, A15 unseen!)")
+    print("  /chess    Watch Animal 4 Whisper Chess (Brain whispers 3.0-bit clue < 5-bit move list -> Big-Lily Hand moves!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
     print("=" * 94)
@@ -417,6 +423,35 @@ def run_repl(pg: BigLilyPlayground) -> None:
             for ln in ep.prompt_text.splitlines()[:-1]:
                 print("   ", ln)
             print(f"  [Big-Lily 104M picks] {pred}  (gold={ep.optimal_action}, honest={ep.metadata['honest_name']}) -> {'WIN!' if pred == ep.optimal_action else 'MISS'}")
+            continue
+        if line.startswith("/chess"):
+            parts_c = line.split(maxsplit=1)
+            ep_ch = generate_whisper_chess_episode(rng.randrange(0, 10_000), depth=2)
+            print(
+                f"  [Animal 4: Whisper Chess | {len(ep_ch.legal_moves)} legal moves = {ep_ch.legal_entropy_bits:.2f} bits > "
+                f"3.00-bit 1-word whisper | tag={ep_ch.tag}]"
+            )
+            for bln in ep_ch.board.ascii_diagram().splitlines():
+                print("   ", bln)
+            if len(parts_c) == 2 and parts_c[1].strip().lower() in CHESS_WHISPER_VOCAB_8:
+                w_word = parts_c[1].strip().lower()
+                who_b = "You (Human Brain)"
+            elif pg.sam_model is not None:
+                w_word, _ = score_options_shared_prefix_kv(
+                    pg.sam_params, pg.tokenizer, ep_ch.format_brain_prompt(), CHESS_WHISPER_VOCAB_8, max_seq=128
+                )
+                who_b = "Sam 23M (Brain)"
+            else:
+                w_word = ep_ch.oracle_whisper
+                who_b = "Engine Brain"
+            cand_eng = tuple(m.english() for m in ep_ch.legal_moves)
+            picked_eng, _ = score_options_shared_prefix_kv(
+                pg.params, pg.tokenizer, ep_ch.format_hand_prompt(w_word), cand_eng, max_seq=256
+            )
+            picked_mv = next(m for m in ep_ch.legal_moves if m.english() == picked_eng)
+            cpl = ep_ch.centipawn_loss(picked_mv)
+            print(f"    [{who_b} whispers]   \"{w_word}\" (3.0 bits; engine best: {ep_ch.best_move.english()} [{ep_ch.best_cp:+d} cp])")
+            print(f"    [Big-Lily Hand plays] {picked_mv.english()} ({picked_mv.uci}) | Centipawn loss = {cpl} cp -> {'EXACT ENGINE MOVE!' if cpl == 0 else ('GOOD MOVE' if cpl <= 60 else 'BLUNDER')}")
             continue
         if line == "/coop":
             ep_c = generate_cooperative_quest_episode(rng.randrange(1_000_000, 9_000_000), heldout=True)
