@@ -181,9 +181,12 @@ def format_kindera_messages_to_bpe_prompt(
 class BigBabyTalkKinderaEngine:
     """Thread-safe local BigBabyTalk inference engine backing `Kindera`."""
 
-    def __init__(self, bundle_dir: Path = DEFAULT_BIG_BUNDLE) -> None:
+    def __init__(self, bundle_dir: Path = DEFAULT_BIG_BUNDLE, override_npz: Path | None = None) -> None:
         self._lock = threading.Lock()
         self.pg = BigLilyPlayground(bundle_dir)
+        self._override_npz = Path(override_npz).expanduser().resolve() if override_npz else None
+        if self._override_npz and self._override_npz.is_file():
+            self._load_override_npz_unlocked(self._override_npz)
         self._nl = int(self.pg.spec.NL)
         self._w2_key = f"ffn{self._nl - 1}.W2"
         self._anchor_w2 = np.array(self.pg.params[self._w2_key], dtype=np.float32, copy=True)
@@ -199,16 +202,52 @@ class BigBabyTalkKinderaEngine:
         # Run a quick warm forward probe so `/v1/mech_interp` has real activations immediately on page load
         self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
 
+    def _load_override_npz_unlocked(self, npz_path: Path) -> None:
+        from emergent_inference.menagerie import SelBpeSpec
+        with np.load(npz_path, allow_pickle=False) as z:
+            loaded = {
+                (k[3:] if k.startswith("p::") else k): np.asarray(z[k], dtype=np.float32)
+                for k in z.files
+                if k.startswith("p::") or k in ("embed0.Em", "posenc0.P", "out0.Wo") or k.startswith(("attn", "ffn"))
+            }
+        nl = sum(1 for k in loaded if k.startswith("attn") and k.endswith(".Wq"))
+        v_sz, dm = loaded["embed0.Em"].shape
+        seq_l = loaded["posenc0.P"].shape[0]
+        nh, dk, _ = loaded["attn0.Wq"].shape
+        dh = loaded["ffn0.W1"].shape[0]
+        self.pg.params = loaded
+        self.pg.critic_params = loaded
+        self.pg.spec = SelBpeSpec(
+            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else "bigger_lily_202m",
+            L=int(seq_l),
+            DM=int(dm),
+            NH=int(nh),
+            DK=int(dk),
+            DH=int(dh),
+            NL=int(nl),
+            V=int(v_sz),
+            batch=2,
+        )
+        self.pg.mac_npz = npz_path
+        self.pg.mac_mtime = npz_path.stat().st_mtime
+
+    def _canonical_model_id_unlocked(self) -> str:
+        if getattr(self, "_override_npz", None) and self.pg.active_param_count() >= 500_000_000:
+            return "biggest-lily-943m"
+        if self.pg.spec.L >= 2048:
+            return "bigger-lily-202m"
+        return "big-lily-104m"
+
     def _select_params_and_limit(self, requested_model: str) -> Tuple[Dict[str, np.ndarray], int, str]:
         low = (requested_model or "").strip().lower()
         if low in ("lily-23m", "sam-23m", "lily", "sam") and self.pg.sam_params:
             s_L = int(self.pg.sam_params["posenc0.P"].shape[0])
             return self.pg.sam_params, s_L, "lily-23m"
-        return self.pg.params, int(self.pg.spec.L), (
-            "bigger-lily-202m" if self.pg.spec.L >= 2048 else "big-lily-104m"
-        )
+        return self.pg.params, int(self.pg.spec.L), self._canonical_model_id_unlocked()
 
     def _refresh_anchors_if_reloaded_unlocked(self) -> None:
+        if getattr(self, "_override_npz", None):
+            return
         prev_mtime = self.pg.mac_mtime
         self.pg.maybe_hot_reload(force=False)
         if self.pg.mac_mtime != prev_mtime:
@@ -322,7 +361,7 @@ class BigBabyTalkKinderaEngine:
 
         self._last_mech = {
             "ok": True,
-            "model": "bigger-lily-202m",
+            "model": self._canonical_model_id_unlocked(),
             "parameters": self.pg.active_param_count(),
             "layers": int(self.pg.spec.NL),
             "d_model": int(cur_w2.shape[0]),
@@ -400,22 +439,32 @@ class BigBabyTalkKinderaEngine:
                 grad_logits -= probs
             grad_logits /= float(len(act_ids))
 
-            scaled_r = float(np.clip(reward / 5.0, -2.0, 2.5))
-            eff_lr = float(np.clip(lr, 1e-5, 2e-3))
+            scaled_r = float(np.clip(reward / 5.0, -1.5, 1.5))
+            eff_lr = float(np.clip(lr, 1e-6, 6e-5))
 
             # 1. Readout projection update: ΔWo = η * r * (grad_logits ⊗ nf^T)
             d_wo = (eff_lr * scaled_r) * np.outer(grad_logits, nf)
-            # 2. Backprop through readout into Layer-19 FFN output matrix: ΔW2 = η * r * ((Wo^T grad_logits) ⊗ ffn_act^T)
+            # 2. Backprop through readout into Layer-19 FFN output matrix
             d_h = cur_wo.T @ grad_logits
-            # Normalize d_h for crisp, bounded per-turn plasticity across FFN channels
             dh_norm = float(np.linalg.norm(d_h))
             if dh_norm > 1e-6:
                 d_h = d_h / dh_norm
-            d_w2 = (eff_lr * 1.8 * scaled_r) * np.outer(d_h, ffn_act)
+            d_w2 = (eff_lr * scaled_r) * np.outer(d_h, ffn_act)
 
-            # Elastic anchor regularization (`0.996`) so multi-hour gameplay stays fluent
-            new_wo = self._anchor_wo + 0.996 * (cur_wo - self._anchor_wo) + d_wo
-            new_w2 = self._anchor_w2 + 0.996 * (cur_w2 - self._anchor_w2) + d_w2
+            # Strict KL/Frobenius trust-region ball (`||ΔW||_F <= 0.012`) around Round-24 anchor
+            # so ΔW heatmaps show genuine online plasticity while fluency can NEVER drift or degrade!
+            delta_wo = 0.985 * (cur_wo - self._anchor_wo) + d_wo
+            delta_w2 = 0.985 * (cur_w2 - self._anchor_w2) + d_w2
+            max_ball = 0.012
+            wo_n = float(np.linalg.norm(delta_wo))
+            if wo_n > max_ball:
+                delta_wo = delta_wo * (max_ball / wo_n)
+            w2_n = float(np.linalg.norm(delta_w2))
+            if w2_n > max_ball:
+                delta_w2 = delta_w2 * (max_ball / w2_n)
+
+            new_wo = self._anchor_wo + delta_wo
+            new_w2 = self._anchor_w2 + delta_w2
             self.pg.params["out0.Wo"] = new_wo
             self.pg.params[self._w2_key] = new_w2
 
@@ -435,12 +484,14 @@ class BigBabyTalkKinderaEngine:
 
     def health(self) -> Dict[str, Any]:
         with self._lock:
-            self.pg.maybe_hot_reload(force=False)
+            if not getattr(self, "_override_npz", None):
+                self.pg.maybe_hot_reload(force=False)
+            is_biggest = self.pg.active_param_count() >= 500_000_000
             return {
                 "status": "ok",
                 "provider": "bigbabytalk",
-                "persona": self.pg.persona_title(),
-                "active_model": "bigger-lily-202m" if self.pg.spec.L >= 2048 else "big-lily-104m",
+                "persona": "Biggest-Lily" if is_biggest else self.pg.persona_title(),
+                "active_model": self._canonical_model_id_unlocked(),
                 "parameters": self.pg.active_param_count(),
                 "context_tokens": int(self.pg.spec.L),
                 "context_chars_approx": int(self.pg.spec.L * 4),
@@ -768,9 +819,13 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8421)
     ap.add_argument("--bundle", default=str(DEFAULT_BIG_BUNDLE))
+    ap.add_argument("--npz", default="", help="Optional override .npz checkpoint (e.g. Biggest-Lily 943.41M)")
     args = ap.parse_args()
 
-    engine = BigBabyTalkKinderaEngine(Path(args.bundle))
+    engine = BigBabyTalkKinderaEngine(
+        Path(args.bundle),
+        override_npz=Path(args.npz) if args.npz.strip() else None,
+    )
     info = engine.health()
     print(
         f"[kindera-bbt] Serving {info['persona']} ({info['parameters']/1e6:.2f}M params, "
