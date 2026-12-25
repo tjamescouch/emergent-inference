@@ -4,7 +4,7 @@
 
 A reformulation of the whisper chess, "RISC for agents", hint ladder, and emergent-inference threads as one family of signalling games with a shared set of knockouts and readouts. This document extends [docs/PLAN.md](PLAN.md) while preserving Generator v2 and all locked evaluation set SHA-256 hashes in [data/eval/manifest.json](../data/eval/manifest.json).
 
-> **Preliminary empirical readout (2026-12-24):** See [**docs/PRELIMINARY_MENAGERIE.md**](PRELIMINARY_MENAGERIE.md) for the narrative synthesis connecting progressive channel compression to order-unraveling and Theory of Mind, along with the completed `SEL` discrete-channel ceilings, Step 1 zero-training ablations on Animals 2 & 3 (`84M` TinyStories reaching `60.0%` / `49.4%` gap closed on `referential_objects`), and the live Animal 1 Level-0 gate (`52.0% -> 100.0%`) on Apple Silicon Metal.
+> **Empirical readout (2026-12-24):** See [**docs/PRELIMINARY_MENAGERIE.md**](PRELIMINARY_MENAGERIE.md) and [**docs/RESULTS_MENAGERIE.md**](RESULTS_MENAGERIE.md) for the narrative synthesis connecting progressive channel compression to order-unraveling and Theory of Mind, along with the completed `SEL` discrete-channel ceilings, Step 1 zero-training ablations on Animals 2 & 3 (`84M` TinyStories reaching `60.0%` / `49.4%` gap closed on `referential_objects`), and the completed Animal 1 Hint-Ladder Stages 1–3 knockouts (`240` episodes/stage on Apple Silicon Metal, confirming `100.0%` Level-0 copying, the Level-1 multi-hop binding cliff at `15` steps where `A9` full-info controls also sit at `50%`, and `19.7x` perplexity drift when `SelMutator` removes the `A7` KL anchor).
 
 ---
 
