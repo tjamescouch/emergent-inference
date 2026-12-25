@@ -179,6 +179,10 @@ def format_kindera_messages_to_bpe_prompt(
     return "".join(kept) + cur
 
 
+MAX_ACT_SEQ_TOKENS: int = 64
+MAX_SLICE_VOXELS: int = 2_097_152  # Strict 8.0 MiB fixed float32 transfer ceiling (zero memory bloat)
+
+
 class BigBabyTalkKinderaEngine:
     """Thread-safe local BigBabyTalk inference engine backing `Kindera`."""
 
@@ -202,6 +206,10 @@ class BigBabyTalkKinderaEngine:
         self._last_mech: Dict[str, Any] = {}
         self._static_tensor_stats: Dict[str, Dict[str, float]] = {}
         self._live_act_tensors: Dict[str, np.ndarray] = {}
+        self._act_valid_tokens: int = 1
+        # Fixed-size preallocated 8.0 MiB float32 output scratch buffer (reused on every /v1/weights/slice call)
+        self._fixed_slice_buf = np.empty((MAX_SLICE_VOXELS,), dtype="<f4")
+        self._init_fixed_activation_buffers_unlocked()
         # Run a quick warm forward probe so `/v1/mech_interp` has real activations immediately on page load
         self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
 
@@ -233,6 +241,44 @@ class BigBabyTalkKinderaEngine:
         )
         self.pg.mac_npz = npz_path
         self.pg.mac_mtime = npz_path.stat().st_mtime
+        import gc
+        gc.collect()
+
+    def _init_fixed_activation_buffers_unlocked(self) -> None:
+        """Preallocate fixed-capacity `[MAX_ACT_SEQ_TOKENS, ...]` float32 activation buffers once (zero per-turn allocs)."""
+        params = self.pg.params
+        nl = int(self.pg.spec.NL)
+        v_sz, dm = params["embed0.Em"].shape
+        nh = int(params["attn0.Wq"].shape[0])
+        dh = int(params["ffn0.W1"].shape[0])
+        cap = MAX_ACT_SEQ_TOKENS
+        bufs: Dict[str, np.ndarray] = {
+            "act0.embed": np.zeros((cap, dm), dtype=np.float32),
+        }
+        for b in range(nl):
+            bufs[f"act{b}.attn"] = np.zeros((nh, cap, cap), dtype=np.float32)
+            bufs[f"act{b}.ffn"] = np.zeros((cap, dh), dtype=np.float32)
+            bufs[f"act{b}.resid"] = np.zeros((cap, dm), dtype=np.float32)
+        bufs["act.logits"] = np.zeros((cap, v_sz), dtype=np.float32)
+        self._live_act_buffers = bufs
+        self._act_valid_tokens = 1
+        self._refresh_live_act_views_unlocked(1)
+
+    def _refresh_live_act_views_unlocked(self, valid_t: int) -> None:
+        """Update zero-copy numpy views over preallocated `_live_act_buffers` for active token count `valid_t`."""
+        vt = max(1, min(MAX_ACT_SEQ_TOKENS, int(valid_t)))
+        self._act_valid_tokens = vt
+        bufs = getattr(self, "_live_act_buffers", None)
+        if not bufs:
+            self._init_fixed_activation_buffers_unlocked()
+            bufs = self._live_act_buffers
+        views: Dict[str, np.ndarray] = {}
+        for k, arr in bufs.items():
+            if arr.ndim == 3:
+                views[k] = arr[:, :vt, :vt]
+            else:
+                views[k] = arr[:vt, :]
+        self._live_act_tensors = views
 
     def _canonical_model_id_unlocked(self) -> str:
         if getattr(self, "_override_npz", None) and self.pg.active_param_count() >= 500_000_000:
@@ -261,6 +307,7 @@ class BigBabyTalkKinderaEngine:
             self._update_count = 0
             self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
             self._static_tensor_stats = {}
+            self._init_fixed_activation_buffers_unlocked()
 
     def _capture_probe_unlocked(self, prompt_str: str) -> np.ndarray:
         """Run exact 20-layer forward pass while recording per-layer residual, attention, and ReLU matrices."""
@@ -280,10 +327,12 @@ class BigBabyTalkKinderaEngine:
         inv_sqrt_dk = np.float32(1.0 / (dk ** 0.5))
 
         h = Em[ids] + P[:T]
-        tail_t = min(T, 128)
-        live_acts: Dict[str, np.ndarray] = {
-            "act0.embed": np.array(h[-tail_t:], dtype=np.float32, copy=True),
-        }
+        tail_t = min(T, MAX_ACT_SEQ_TOKENS)
+        bufs = getattr(self, "_live_act_buffers", None)
+        if not bufs or bufs["act0.embed"].shape[1] != dm:
+            self._init_fixed_activation_buffers_unlocked()
+            bufs = self._live_act_buffers
+        bufs["act0.embed"][:tail_t, :] = h[-tail_t:]
         future = np.triu(np.ones((T, T), dtype=bool), 1)[None, :, :]
         act_rows: List[List[float]] = []
         attn_rows: List[List[float]] = []
@@ -307,7 +356,7 @@ class BigBabyTalkKinderaEngine:
             mx = np.max(scores, axis=-1, keepdims=True)
             ex = np.exp(scores - mx)
             probs = ex / np.sum(ex, axis=-1, keepdims=True)
-            live_acts[f"act{b}.attn"] = np.array(probs[:, -tail_t:, -tail_t:], dtype=np.float32, copy=True)
+            bufs[f"act{b}.attn"][:, :tail_t, :tail_t] = probs[:, -tail_t:, -tail_t:]
             # Last-token attention concentration across all heads (`max_j P[h, T-1, j]`)
             head_focus = probs[:, -1, :].max(axis=-1)
             attn_rows.append([round(float(x), 4) for x in head_focus])
@@ -321,12 +370,12 @@ class BigBabyTalkKinderaEngine:
             W2 = np.asarray(params[f"ffn{b}.W2"], dtype=np.float32)
             b2 = np.asarray(params[f"ffn{b}.b2"], dtype=np.float32)
             act = np.maximum(n2 @ W1.T + b1, np.float32(0.0))
-            live_acts[f"act{b}.ffn"] = np.array(act[-tail_t:], dtype=np.float32, copy=True)
+            bufs[f"act{b}.ffn"][:tail_t, :] = act[-tail_t:]
             relu_pct.append(round(float((act[-1] > 0).mean() * 100.0), 1))
             if b == nl - 1:
                 last_ffn_act = act[-1].copy()
             h = h + act @ W2.T + b2
-            live_acts[f"act{b}.resid"] = np.array(h[-tail_t:], dtype=np.float32, copy=True)
+            bufs[f"act{b}.resid"][:tail_t, :] = h[-tail_t:]
 
             # Block-mean signed residual activation across 32 channel groups on final token
             h_last = h[-1, : n_blocks * blk_sz].reshape(n_blocks, blk_sz).mean(axis=1)
@@ -336,9 +385,9 @@ class BigBabyTalkKinderaEngine:
         nf = nf_tail[-1]
         Wo_out = np.asarray(params["out0.Wo"], dtype=np.float32)
         logits_tail = nf_tail @ Wo_out.T
-        live_acts["act.logits"] = np.array(logits_tail, dtype=np.float32, copy=True)
+        bufs["act.logits"][:tail_t, :] = logits_tail
+        self._refresh_live_act_views_unlocked(tail_t)
         logits = logits_tail[-1]
-        self._live_act_tensors = live_acts
         self._last_nf = nf
         self._last_ffn_act = last_ffn_act
         self._rebuild_mech_snapshot_unlocked(act_rows, attn_rows, relu_pct, logits, T)
@@ -674,24 +723,39 @@ class BigBabyTalkKinderaEngine:
 
             full_rows, full_cols = int(mat.shape[0]), int(mat.shape[1])
             st = max(1, min(16, int(stride)))
+            # Enforce strict MAX_SLICE_VOXELS (8.0 MiB) fixed buffer ceiling so neither Python nor Chrome leaks/bloats
+            total_px = full_rows * full_cols
+            if total_px > MAX_SLICE_VOXELS:
+                if plane_norm in ("coronal", "sagittal") or full_rows == 1:
+                    min_st = int(np.ceil(total_px / float(MAX_SLICE_VOXELS)))
+                else:
+                    min_st = int(np.ceil((total_px / float(MAX_SLICE_VOXELS)) ** 0.5))
+                st = max(st, min_st)
+
             if st > 1:
                 if plane_norm in ("coronal", "sagittal"):
-                    # Preserve all Z-layer rows (`24` or `32`) while striding the wide axis!
                     mat_view = mat[:, ::st]
                 else:
                     mat_view = mat[:, ::st] if full_rows == 1 else mat[::st, ::st]
             else:
                 mat_view = mat
 
-            contig = np.ascontiguousarray(mat_view, dtype="<f4")
-            flat = contig.ravel()
-            if flat.size > 0:
+            n_vox = int(mat_view.size)
+            fixed_buf = getattr(self, "_fixed_slice_buf", None)
+            if fixed_buf is None or fixed_buf.size < MAX_SLICE_VOXELS:
+                fixed_buf = np.empty((MAX_SLICE_VOXELS,), dtype="<f4")
+                self._fixed_slice_buf = fixed_buf
+            flat = fixed_buf[:n_vox]
+            np.copyto(flat, mat_view.reshape(-1), casting="unsafe")
+            v_rows, v_cols = int(mat_view.shape[0]), int(mat_view.shape[1])
+
+            if n_vox > 0:
                 f_min = float(np.min(flat))
                 f_max = float(np.max(flat))
                 f_mean = float(np.mean(flat, dtype=np.float64))
                 f_std = float(np.std(flat, dtype=np.float64))
                 l2 = float(np.linalg.norm(flat.astype(np.float64)))
-                sub = flat[:: max(1, flat.size // 131072)]
+                sub = flat[:: max(1, n_vox // 131072)]
                 p01, p99 = [float(x) for x in np.percentile(sub, [1.0, 99.0])]
             else:
                 f_min = f_max = f_mean = f_std = l2 = p01 = p99 = 0.0
@@ -708,11 +772,12 @@ class BigBabyTalkKinderaEngine:
                 "mode": "dw" if mode == "dw" else "w",
                 "orig_shape": orig_shape,
                 "full_2d_shape": [full_rows, full_cols],
-                "rows": int(contig.shape[0]),
-                "cols": int(contig.shape[1]),
+                "rows": v_rows,
+                "cols": v_cols,
                 "stride": st,
+                "max_buffer_voxels": MAX_SLICE_VOXELS,
                 "head": selected_head,
-                "numel_returned": int(contig.size),
+                "numel_returned": n_vox,
                 "numel_full_2d": int(full_rows * full_cols),
                 "min": f_min,
                 "max": f_max,
@@ -723,7 +788,7 @@ class BigBabyTalkKinderaEngine:
                 "p99": p99,
                 "update_count": int(self._update_count),
             }
-            return contig.tobytes(), meta
+            return memoryview(flat).tobytes(), meta
 
     def apply_reward_weight_update(
         self,
