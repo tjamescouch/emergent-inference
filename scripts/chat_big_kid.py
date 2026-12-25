@@ -70,6 +70,18 @@ from emergent_inference.theory_of_mind_game import (  # noqa: E402
     TOM_ROLES,
     build_seven_rung_tom_battery,
 )
+from emergent_inference.morphosyntax_games import (  # noqa: E402
+    MORPH_RUNGS,
+    build_morphosyntax_battery,
+)
+from emergent_inference.clue_game import (  # noqa: E402
+    CLUE_RUNGS,
+    build_clue_battery,
+)
+from emergent_inference.mental_stack_game import (  # noqa: E402
+    STACK_RUNGS,
+    build_mental_stack_battery,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -164,16 +176,23 @@ class BigLilyPlayground:
                 with np.load(self.mac_npz, allow_pickle=False) as zc:
                     self.critic_params = {k[3:]: np.asarray(zc[k], dtype=np.float32) for k in zc.files if k.startswith("p::")}
                 self.mac_mtime = mt
-                events.append(f"Mac High (L={int(self.critic_params['posenc0.P'].shape[0])})")
+                n_m = sum(v.size for v in self.critic_params.values()) / 1e6
+                events.append(f"Mac High ({n_m:.1f}M, L={int(self.critic_params['posenc0.P'].shape[0])})")
         self.params = self.critic_params if self.active_campus == "mac" else self.cuda_params
         prev_L = self.spec.L
+        prev_NL = self.spec.NL
         self._sync_context_spec()
+        if self.spec.NL != prev_NL:
+            events.append(f"depth scaled {prev_NL} -> {self.spec.NL} blocks ({self.active_param_count()/1e6:.2f}M weights)")
         if self.spec.L != prev_L:
-            events.append(f"context window expanded {prev_L} -> {self.spec.L} tokens (~{int(self.spec.L * 3.94):,} chars)")
+            events.append(f"context window expanded {prev_L} -> {self.spec.L} tokens (~{int(self.spec.L * 3.945):,} chars)")
         return events
 
     def active_param_count(self) -> int:
         return int(sum(v.size for v in self.params.values()))
+
+    def persona_title(self) -> str:
+        return "Bigger-Lily" if (self.spec.NL >= 20 or self.spec.L >= 2048) else "Big-Lily"
 
     def _sync_context_spec(self) -> None:
         from dataclasses import replace as _dc_replace
@@ -181,9 +200,11 @@ class BigLilyPlayground:
         if "posenc0.P" not in self.params:
             return
         active_L = int(self.params["posenc0.P"].shape[0])
-        self.spec = _dc_replace(self.spec, name=f"big_lily_L{active_L}", L=active_L)
+        active_NL = sum(1 for k in self.params if k.startswith("attn") and k.endswith(".Wq")) or self.spec.NL
+        lbl = f"bigger_lily_L{active_L}" if (active_NL >= 20 or active_L >= 2048) else f"big_lily_L{active_L}"
+        self.spec = _dc_replace(self.spec, name=lbl, L=active_L, NL=active_NL)
         self.model = BigBabyTalkModel(
-            label=f"big_lily_L{active_L}",
+            label=lbl,
             arch="bpe_sel",
             spec=self.spec,
             params=self.params,
@@ -274,8 +295,8 @@ def run_repl(pg: BigLilyPlayground) -> None:
 
     print("=" * 94)
     print(
-        f"Big-Lily L={pg.spec.L} REPL  : {rec['small_params']:,} -> {n_params:,} weights "
-        f"(HyperClone + Interleaved Depth, L={pg.spec.L} [~{approx_chars:,} chars])"
+        f"{pg.persona_title()} L={pg.spec.L} REPL  : {rec['small_params']:,} -> {n_params:,} weights "
+        f"(HyperClone NL={pg.spec.NL}, L={pg.spec.L} [~{approx_chars:,} chars])"
     )
     print(
         f"Step-0 Exact Parity   : max|d_logit|_f64 = {rec['step0_max_abs_logit_diff_f64']:.2e} | "
@@ -304,7 +325,10 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /dialect  Watch Big-Lily learn a fresh 4-word village dialect live in-context (Rounds 1..5)")
     print("  /fog      Watch Big-Lily catch an unseen liar in thick fog by remembering Rounds 1..3!")
     print("  /coop     Watch 2-player 3-turn Cooperative Blueprint & Scout Relay (Sam <-> Big-Lily, A15 unseen!)")
-    print("  /tom      Gamified 7-Rung Theory of Mind (who are you / who am I / he / it / thinking / I notice you; '/tom all')")
+    print("  /tom      Gamified 11-Rung Theory of Mind (who are you / who am I / he / it / thinking / I notice you; '/tom all')")
+    print("  /morph    Gamified 9-Rung Gender, Number & Part-of-Speech Tracker ('/morph all', '/morph gender|number|pos')")
+    print("  /clue     Gamified 4-Rung Pocket Clue Hidden-Card & Public-Pass Deduction ('/clue', '/clue all')")
+    print("  /stack    Gamified 4-Rung LIFO Mental Stack & Nested Subgoal Unwinding ('/stack', '/stack all')")
     print("  /chess    Watch Animal 4 Whisper Chess (Brain whispers 3.0-bit clue < 5-bit move list -> Big-Lily Hand moves!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
@@ -328,7 +352,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
             else (f"Mac-High {m_tag}" if pg.active_campus == "mac" else f"CUDA-Uni {m_tag}")
         )
         try:
-            line = input(f"\nYou (to Big-Lily [{campus_lbl}]) > ").strip()
+            line = input(f"\nYou (to {pg.persona_title()} [{campus_lbl}]) > ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nBye!")
             break
@@ -525,6 +549,132 @@ def run_repl(pg: BigLilyPlayground) -> None:
                 print(f'    [Big-Lily picks] "{picked_t}"')
                 print(f'    [Oracle ToM]     "{pr_t.gold_text}" -> {"WIN!" if picked_t == pr_t.gold_text else "MISS"}')
             continue
+        if line.startswith("/morph"):
+            parts_m = line.split(maxsplit=1)
+            arg_m = parts_m[1].strip().lower() if len(parts_m) == 2 else ""
+            if arg_m == "pos":
+                arg_m = "part_of_speech"
+            m_battery = build_morphosyntax_battery(heldout=True, seeds_per_rung=4)
+            if arg_m == "all":
+                print(
+                    f"  [Animal 16: {len(MORPH_RUNGS)}-Rung Gender, Number & Part-of-Speech Battery | "
+                    f"{len(m_battery)} Unseen A15 Probes (25.0% floor)]"
+                )
+                by_rm: Dict[str, List[bool]] = {}
+                by_ax: Dict[str, List[bool]] = {}
+                for pr_m in m_battery:
+                    picked_m, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, pr_m.prompt_text, pr_m.choices, max_seq=256
+                    )
+                    ok_m = picked_m == pr_m.gold_text
+                    by_rm.setdefault(pr_m.rung, []).append(ok_m)
+                    by_ax.setdefault(pr_m.axis, []).append(ok_m)
+                tot_m = sum(sum(v) for v in by_rm.values())
+                for r_m in MORPH_RUNGS:
+                    vals_m = by_rm.get(r_m, [])
+                    print(f"    {r_m:<30}: {sum(vals_m)}/{len(vals_m)} ({100.0 * sum(vals_m) / max(1, len(vals_m)):5.1f}%)")
+                for ax_k in ("gender", "number", "part_of_speech"):
+                    vals_a = by_ax.get(ax_k, [])
+                    print(f"    AXIS {ax_k:<25}: {sum(vals_a)}/{len(vals_a)} ({100.0 * sum(vals_a) / max(1, len(vals_a)):5.1f}%)")
+                print(
+                    f"    OVERALL {len(MORPH_RUNGS)}-RUNG MORPHOSYNTAX   : {tot_m}/{len(m_battery)} "
+                    f"({100.0 * tot_m / len(m_battery):5.1f}% vs. 25.0% floor)"
+                )
+            else:
+                pool_m = [
+                    p for p in m_battery if arg_m and (arg_m in p.rung or arg_m == p.axis)
+                ] or list(m_battery)
+                pr_m = rng.choice(pool_m)
+                picked_m, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_m.prompt_text, pr_m.choices, max_seq=256
+                )
+                print(
+                    f"  [Animal 16: Morphosyntax Tracker | Axis={pr_m.axis} | Rung={pr_m.rung} ({pr_m.subkind}) | Unseen A15]"
+                )
+                for pln in pr_m.prompt_text.splitlines()[:-1]:
+                    print("   ", pln)
+                print(f'    [{pg.persona_title()} picks] "{picked_m}"')
+                print(
+                    f'    [Oracle Grammar] "{pr_m.gold_text}" (trap="{pr_m.recency_or_lookup_trap}") -> '
+                    f'{"WIN!" if picked_m == pr_m.gold_text else "MISS"}'
+                )
+            continue
+        if line.startswith("/clue"):
+            parts_cl = line.split(maxsplit=1)
+            arg_cl = parts_cl[1].strip().lower() if len(parts_cl) == 2 else ""
+            cl_battery = build_clue_battery(heldout=True, seeds_per_rung=4)
+            if arg_cl == "all":
+                print(
+                    f"  [Animal 17: {len(CLUE_RUNGS)}-Rung Pocket Clue Deduction Battery | "
+                    f"{len(cl_battery)} Unseen A15 Probes (25.0% floor)]"
+                )
+                by_cl: Dict[str, List[bool]] = {}
+                for pr_cl in cl_battery:
+                    picked_cl, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, pr_cl.prompt_text, pr_cl.choices, max_seq=384
+                    )
+                    by_cl.setdefault(pr_cl.rung, []).append(picked_cl == pr_cl.gold_text)
+                tot_cl = sum(sum(v) for v in by_cl.values())
+                for r_cl in CLUE_RUNGS:
+                    vals_cl = by_cl.get(r_cl, [])
+                    print(f"    {r_cl:<30}: {sum(vals_cl)}/{len(vals_cl)} ({100.0 * sum(vals_cl) / max(1, len(vals_cl)):5.1f}%)")
+                print(
+                    f"    OVERALL {len(CLUE_RUNGS)}-RUNG POCKET CLUE     : {tot_cl}/{len(cl_battery)} "
+                    f"({100.0 * tot_cl / len(cl_battery):5.1f}% vs. 25.0% floor)"
+                )
+            else:
+                pool_cl = [p for p in cl_battery if arg_cl and arg_cl in p.rung] or list(cl_battery)
+                pr_cl = rng.choice(pool_cl)
+                picked_cl, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_cl.prompt_text, pr_cl.choices, max_seq=384
+                )
+                print(f"  [Animal 17: Pocket Clue | Rung={pr_cl.rung} ({pr_cl.subkind}) | Unseen A15 Deck]")
+                for pln in pr_cl.prompt_text.splitlines()[:-1]:
+                    print("   ", pln)
+                print(f'    [{pg.persona_title()} accuses] "{picked_cl}"')
+                print(
+                    f'    [Mystery Envelope] "{pr_cl.gold_text}" (trap="{pr_cl.recency_or_surface_trap}") -> '
+                    f'{"WIN!" if picked_cl == pr_cl.gold_text else "MISS"}'
+                )
+            continue
+        if line.startswith("/stack"):
+            parts_st = line.split(maxsplit=1)
+            arg_st = parts_st[1].strip().lower() if len(parts_st) == 2 else ""
+            st_battery = build_mental_stack_battery(heldout=True, seeds_per_rung=4)
+            if arg_st == "all":
+                print(
+                    f"  [Animal 18: {len(STACK_RUNGS)}-Rung LIFO Mental Stack Battery | "
+                    f"{len(st_battery)} Unseen A15 Probes (25.0% floor)]"
+                )
+                by_st: Dict[str, List[bool]] = {}
+                for pr_st in st_battery:
+                    picked_st, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, pr_st.prompt_text, pr_st.choices, max_seq=384
+                    )
+                    by_st.setdefault(pr_st.rung, []).append(picked_st == pr_st.gold_text)
+                tot_st = sum(sum(v) for v in by_st.values())
+                for r_st in STACK_RUNGS:
+                    vals_st = by_st.get(r_st, [])
+                    print(f"    {r_st:<30}: {sum(vals_st)}/{len(vals_st)} ({100.0 * sum(vals_st) / max(1, len(vals_st)):5.1f}%)")
+                print(
+                    f"    OVERALL {len(STACK_RUNGS)}-RUNG MENTAL STACK    : {tot_st}/{len(st_battery)} "
+                    f"({100.0 * tot_st / len(st_battery):5.1f}% vs. 25.0% floor)"
+                )
+            else:
+                pool_st = [p for p in st_battery if arg_st and arg_st in p.rung] or list(st_battery)
+                pr_st = rng.choice(pool_st)
+                picked_st, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_st.prompt_text, pr_st.choices, max_seq=384
+                )
+                print(f"  [Animal 18: Mental Stack | Rung={pr_st.rung} ({pr_st.subkind}) | Unseen A15]")
+                for pln in pr_st.prompt_text.splitlines()[:-1]:
+                    print("   ", pln)
+                print(f'    [{pg.persona_title()} pops/tops] "{picked_st}"')
+                print(
+                    f'    [Oracle Stack Top]  "{pr_st.gold_text}" (trap="{pr_st.recency_or_primacy_trap}") -> '
+                    f'{"WIN!" if picked_st == pr_st.gold_text else "MISS"}'
+                )
+            continue
         if line == "/demo" and pg.sam_model is not None:
             ep = generate_grid_map_episode(rng.randrange(1_000_000, 9_000_000))
             s_dec = BpeSelKVCacheDecoder(pg.sam_params, max_seq=128, dtype=np.float32)
@@ -571,7 +721,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
                 history.append((line, verb, chosen_rep))
         else:
             tag_out = f"Mac-High L={pg.spec.L}" if pg.active_campus == "mac" else f"CUDA-Uni L={pg.spec.L}"
-            sys.stdout.write(f"Big-Lily [{tag_out}] > ")
+            sys.stdout.write(f"{pg.persona_title()} [{tag_out}] > ")
             sys.stdout.flush()
             rep = pg.stream_reply(full_p, stop_on_quote=True)
             if rep:
