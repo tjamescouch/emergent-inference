@@ -2,7 +2,7 @@
 
 Can a small pretrained language model (~100M parameters) that already knows English acquire **transferable deductive inference** by playing a cooperative split-premise communication game under reinforcement learning, with no labelled reasoning traces?
 
-This repository implements the pre-registered experimental protocol in [docs/PLAN.md](docs/PLAN.md), the multi-game Hint-Ladder & RISC signalling extension in [docs/MENAGERIE.md](docs/MENAGERIE.md) (with narrative findings in [docs/PRELIMINARY_MENAGERIE.md](docs/PRELIMINARY_MENAGERIE.md), [docs/RESULTS_MENAGERIE.md](docs/RESULTS_MENAGERIE.md), and the extended cheap-talk, Theory-of-Mind, and scaling study in [docs/MENAGERIE_PUSH.md](docs/MENAGERIE_PUSH.md)), and the related-work synthesis in [docs/RELATED.md](docs/RELATED.md).
+This repository implements the pre-registered experimental protocol in [docs/PLAN.md](docs/PLAN.md), the multi-game Hint-Ladder & RISC signalling extension in [docs/MENAGERIE.md](docs/MENAGERIE.md) (with narrative findings in [docs/PRELIMINARY_MENAGERIE.md](docs/PRELIMINARY_MENAGERIE.md), [docs/RESULTS_MENAGERIE.md](docs/RESULTS_MENAGERIE.md), the extended cheap-talk, Theory-of-Mind, and scaling study in [docs/MENAGERIE_PUSH.md](docs/MENAGERIE_PUSH.md), and the unified persistent Twin-Kid self-identity, pronoun, and split-math study in [docs/TWIN_KIDS.md](docs/TWIN_KIDS.md)), and the related-work synthesis in [docs/RELATED.md](docs/RELATED.md).
 
 ## Experimental Overview
 

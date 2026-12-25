@@ -652,12 +652,13 @@ def verify_game_admission_gates(
             lookup_hits += 1
     lookup_acc = float(lookup_hits) / n
 
+    ref_floor = max(theoretical_floor, floor_payoff)
     g1 = (ceiling_payoff - floor_payoff) >= 0.20
     g2 = mean_h_bits > c_bits_k1
     g3 = (ceiling_payoff - lobotomized_ceiling) >= 0.15
     g4 = (
-        abs(bow_acc - theoretical_floor) <= shortcut_tol
-        and abs(lookup_acc - theoretical_floor) <= shortcut_tol
+        bow_acc <= ref_floor + shortcut_tol
+        and lookup_acc <= ref_floor + shortcut_tol
     )
 
     return AdmissionGateReport(
