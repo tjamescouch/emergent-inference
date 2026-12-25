@@ -78,6 +78,10 @@ from emergent_inference.clue_game import (  # noqa: E402
     CLUE_RUNGS,
     build_clue_battery,
 )
+from emergent_inference.mental_stack_game import (  # noqa: E402
+    STACK_RUNGS,
+    build_mental_stack_battery,
+)
 
 DEFAULT_BIG_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_104m_L512")
 DEFAULT_CRITIC_BUNDLE = Path("/Users/jamescouch/dev/emergent-inference/checkpoints/big_lily_local_lexicon_critic")
@@ -324,6 +328,7 @@ def run_repl(pg: BigLilyPlayground) -> None:
     print("  /tom      Gamified 11-Rung Theory of Mind (who are you / who am I / he / it / thinking / I notice you; '/tom all')")
     print("  /morph    Gamified 9-Rung Gender, Number & Part-of-Speech Tracker ('/morph all', '/morph gender|number|pos')")
     print("  /clue     Gamified 4-Rung Pocket Clue Hidden-Card & Public-Pass Deduction ('/clue', '/clue all')")
+    print("  /stack    Gamified 4-Rung LIFO Mental Stack & Nested Subgoal Unwinding ('/stack', '/stack all')")
     print("  /chess    Watch Animal 4 Whisper Chess (Brain whispers 3.0-bit clue < 5-bit move list -> Big-Lily Hand moves!)")
     print(f"  /demo     Watch 23M Sam whisper 3 map words to {n_params/1e6:.2f}M Big-Lily")
     print(f"  /reset    Clear {pg.spec.L}-token conversation memory         /quit     Exit")
@@ -630,6 +635,44 @@ def run_repl(pg: BigLilyPlayground) -> None:
                 print(
                     f'    [Mystery Envelope] "{pr_cl.gold_text}" (trap="{pr_cl.recency_or_surface_trap}") -> '
                     f'{"WIN!" if picked_cl == pr_cl.gold_text else "MISS"}'
+                )
+            continue
+        if line.startswith("/stack"):
+            parts_st = line.split(maxsplit=1)
+            arg_st = parts_st[1].strip().lower() if len(parts_st) == 2 else ""
+            st_battery = build_mental_stack_battery(heldout=True, seeds_per_rung=4)
+            if arg_st == "all":
+                print(
+                    f"  [Animal 18: {len(STACK_RUNGS)}-Rung LIFO Mental Stack Battery | "
+                    f"{len(st_battery)} Unseen A15 Probes (25.0% floor)]"
+                )
+                by_st: Dict[str, List[bool]] = {}
+                for pr_st in st_battery:
+                    picked_st, _ = score_options_shared_prefix_kv(
+                        pg.params, pg.tokenizer, pr_st.prompt_text, pr_st.choices, max_seq=384
+                    )
+                    by_st.setdefault(pr_st.rung, []).append(picked_st == pr_st.gold_text)
+                tot_st = sum(sum(v) for v in by_st.values())
+                for r_st in STACK_RUNGS:
+                    vals_st = by_st.get(r_st, [])
+                    print(f"    {r_st:<30}: {sum(vals_st)}/{len(vals_st)} ({100.0 * sum(vals_st) / max(1, len(vals_st)):5.1f}%)")
+                print(
+                    f"    OVERALL {len(STACK_RUNGS)}-RUNG MENTAL STACK    : {tot_st}/{len(st_battery)} "
+                    f"({100.0 * tot_st / len(st_battery):5.1f}% vs. 25.0% floor)"
+                )
+            else:
+                pool_st = [p for p in st_battery if arg_st and arg_st in p.rung] or list(st_battery)
+                pr_st = rng.choice(pool_st)
+                picked_st, _ = score_options_shared_prefix_kv(
+                    pg.params, pg.tokenizer, pr_st.prompt_text, pr_st.choices, max_seq=384
+                )
+                print(f"  [Animal 18: Mental Stack | Rung={pr_st.rung} ({pr_st.subkind}) | Unseen A15]")
+                for pln in pr_st.prompt_text.splitlines()[:-1]:
+                    print("   ", pln)
+                print(f'    [{pg.persona_title()} pops/tops] "{picked_st}"')
+                print(
+                    f'    [Oracle Stack Top]  "{pr_st.gold_text}" (trap="{pr_st.recency_or_primacy_trap}") -> '
+                    f'{"WIN!" if picked_st == pr_st.gold_text else "MISS"}'
                 )
             continue
         if line == "/demo" and pg.sam_model is not None:
