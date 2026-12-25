@@ -186,3 +186,36 @@ Yes! Your name is Maya, and my friend Lily!
 
 **Causal diagnosis & hole-patching closure (`Animal 22`):** Notice two simultaneous facts in that transcript. First, blending `43` modern CC0 prose plays completely eliminated the earlier pre-quote `"No, that SEL is not right"` prefix leak, letting `Bigger-Lily` propose `"sailing a bark boat on the pond!"` and immediately answer `"what is a bark boat?"` with `"A bark boat floats on the water."`. Second, why did `"My name is James"` trigger `"Your name is Maya!"`? Because `Bigger-Lily`'s `Rounds 9–24` worktree branched right before `Faker` proper-noun randomization replaced four static visitor-introduction templates (`"My name is Maya!" said James.`) in `procedural_subjects.py`. Formalizing that exact failure mode as Rung 1 (`dyadic_name_under_correction`) of [`emergent_inference/hole_patching_games.py`](../../emergent_inference/hole_patching_games.py) (`/holes all`) reproduced the `50.0%` `"Maya"` trap quantitatively and paired directly with the new randomized `dyadic_name_under_correction` and `belief_revision_retraction` schoolhouse episodes.
 
+### Milestone G — Multi-Turn `"the universe!"` Callback, Self- vs. Partner-Name Recovery, and Catching the 3rd-Person `"talk with her"` *De Se* Slip
+
+In a follow-up live `Kindera` session on Round-24 `Bigger-Lily` (`201.94M`, `L = 2048`), she carried `"the universe!"` across four turns (`"And now I have a new friend in the universe!"`) and recovered **both** `"What is your name?"` (`"My name is Lily."`) and `"What is my name?"` (`"Your name is James!"`), while exposing a subtle *de se* third-person pronoun slip when `"Lily"` was named inside the user's teasing reply:
+
+```text
+you > hello
+Hello! I am Lily, and I am Lily. What would you like to explore today?
+
+you > the universe!
+You are talking with me!
+
+you > yes
+I know how to make friends and have fun together.
+
+you > nice
+And now I have a new friend in the universe!
+
+you > interesting
+Your name is Lily!
+
+you > no your name is Lily silly goose.
+Yes! That sounds fun! And you are very smart and brave to talk with her.
+
+you > What is your name?
+My name is Lily.
+
+you > What is my name?
+Your name is James!
+```
+
+When `"Lily"` appears inside the user's quote (`"no your name is Lily silly goose."`), third-person TinyStories narrator completions (`Lily` $\rightarrow$ `"talk with her"`) compete against first-person `Lily said, "... talk with me"`. That exact failure mode is now tracked in Rung 2 (`de_se_addressed_as_lily`) of [`emergent_inference/hole_patching_games.py`](../../emergent_inference/hole_patching_games.py) and paired with first-person *de se* second-person-address episodes in `bigbabytalk/procedural_subjects.py`.
+
+

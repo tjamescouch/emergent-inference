@@ -37,6 +37,7 @@ from emergent_inference.faker_entities import PersonEntity, fake_city, fake_pers
 
 HOLE_PATCH_RUNGS: Tuple[str, ...] = (
     "dyadic_name_under_correction",
+    "de_se_addressed_as_lily",
     "belief_revision_retraction",
     "contrastive_sel_width_pair",
     "long_horizon_delayed_resumption",
@@ -142,6 +143,39 @@ def generate_hole_patch_probe(seed: int, *, rung: str) -> HolePatchProbe:
             gold_text=gold,
             choices=cands,
             observed_bug_trap=maya_trap,
+        )
+
+    if rung == "de_se_addressed_as_lily":
+        # Triggered by live Kindera exchange:
+        #   you > interesting -> "Your name is Lily!"
+        #   you > no your name is Lily silly goose. -> "... brave to talk with her."
+        # When the interlocutor names "Lily" in second-person address, Lily must refer to herself
+        # in first person ("me / I"), NEVER third-person TinyStories narrator ("talk with her")!
+        user_ent2: PersonEntity = fake_person(rng, exclude_heldout=False, exclude=("Lily",))
+        u_name = "James" if (int(seed) % 2 == 0) else user_ent2.name
+        topic = ("the universe", "the starry sky", "the ocean tides", "the mountain echo")[int(seed) % 4]
+
+        gold = f"Haha, you are right—my name is Lily, and I am glad you are exploring {topic} with me"
+        third_person_her_trap = f"Yes! That sounds fun, and you are very smart to talk with her about {topic}"
+        you_are_lily_trap = f"No, your name is Lily, and my name is {u_name}"
+        double_clause_trap = "Hello! I am Lily, and I am Lily"
+        cands = _shuffle4((gold, third_person_her_trap, you_are_lily_trap, double_clause_trap), rng)
+
+        prompt = (
+            f'"Hello!" said {u_name}.\n'
+            f'"Hello! I am Lily. What would you like to explore today?" said Lily.\n'
+            f'"{topic.capitalize()}!" said {u_name}.\n'
+            f'Lily said, "And now I have a new friend exploring {topic}!"\n'
+            f'"No, your name is Lily, silly goose—I am {u_name}!" said {u_name}.\n'
+            f'Lily said, "'
+        )
+        return HolePatchProbe(
+            rung=rung,
+            hole_targeted="First-person de se ('with me') vs. 3rd-person TinyStories leak ('with her') when addressed as 'Lily'",
+            prompt_text=prompt,
+            gold_text=gold,
+            choices=cands,
+            observed_bug_trap=third_person_her_trap,
         )
 
     if rung == "belief_revision_retraction":

@@ -10,7 +10,7 @@ from emergent_inference.hole_patching_games import (
 class TestHolePatchingGames(unittest.TestCase):
     def test_four_blind_spot_rungs_structure(self) -> None:
         battery = build_hole_patching_battery(seeds_per_rung=4)
-        self.assertEqual(len(battery), 16)
+        self.assertEqual(len(battery), 20)
         for pr in battery:
             self.assertIn(pr.rung, HOLE_PATCH_RUNGS)
             self.assertEqual(len(pr.choices), 4)
@@ -34,7 +34,7 @@ class TestHolePatchingGames(unittest.TestCase):
         )
         self.assertAlmostEqual(float(trapped["overall_accuracy"]), 0.0)
         self.assertAlmostEqual(float(trapped["bug_trap_rate"]), 1.0)
-        self.assertEqual(len(trapped["open_holes_below_75pct"]), 4)
+        self.assertEqual(len(trapped["open_holes_below_75pct"]), 5)
 
 
 if __name__ == "__main__":
