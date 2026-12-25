@@ -40,11 +40,12 @@ class TestMorphosyntaxGames(unittest.TestCase):
             {d[0] for d in TRAIN_DERIVATIONAL_FAMILIES}.isdisjoint({d[0] for d in HELDOUT_DERIVATIONAL_FAMILIES})
         )
 
-    def test_nine_rung_battery_well_formed_and_balanced(self) -> None:
-        self.assertEqual(len(MORPH_RUNGS), 9)
+    def test_ten_rung_battery_well_formed_and_balanced(self) -> None:
+        self.assertEqual(len(MORPH_RUNGS), 10)
+        self.assertIn("syntactic_subject_vs_agent", MORPH_RUNGS)
         for ho in (False, True):
             bat = build_morphosyntax_battery(heldout=ho, seeds_per_rung=4)
-            self.assertEqual(len(bat), 36)
+            self.assertEqual(len(bat), 40)
             for pr in bat:
                 self.assertEqual(len(pr.choices), 4)
                 self.assertEqual(len(set(pr.choices)), 4)
@@ -62,7 +63,7 @@ class TestMorphosyntaxGames(unittest.TestCase):
             seeds_per_rung=4,
         )
         self.assertEqual(res_oracle["accuracy"], 1.0)
-        for ax in ("gender", "number", "part_of_speech"):
+        for ax in ("gender", "number", "part_of_speech", "syntactic_role"):
             self.assertEqual(res_oracle["by_axis"][ax]["accuracy"], 1.0)
 
         res_trap = evaluate_all_morphosyntax_rungs(
