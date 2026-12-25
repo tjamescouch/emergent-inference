@@ -284,6 +284,19 @@ class BigLilyPlayground:
         return raw_out.strip()
 
 
+def _normalize_chat_utterance(raw_line: str) -> str:
+    """Ensure bare chat replies ('Hello', 'ok', 'yes') end with quote-safe sentence punctuation in BPE."""
+    s = raw_line.strip()
+    if not s:
+        return s
+    low = s.lower()
+    if low in ("ok", "okay"):
+        return "Okay."
+    if s[0].islower():
+        s = s[0].upper() + s[1:]
+    if s[-1] not in ".!?":
+        s = s + "."
+    return s
 def run_repl(pg: BigLilyPlayground) -> None:
     rec = pg.manifest["upscale_receipt"]
     sp = pg.manifest["skill_preservation"]
@@ -688,15 +701,19 @@ def run_repl(pg: BigLilyPlayground) -> None:
 
         # Turn 1 (`not history`): bare opening `"` so zero persona name ("Lily") ever leaks into the prompt!
         # Turn 2+ (`history` non-empty): pre-quote `Lily said, "` in native BPE tokens (`stop_on_quote=True`),
-        # locking Turn 2+ to first-person Lily immediately without unseen `Me:` colon-token artifacts!
-        verb = "asked" if line.endswith("?") else "said"
+        # keeping Turn 0 history in post-quote `"..." said Lily.` to match `format_episode_play_style` 1-to-1!
+        norm_line = _normalize_chat_utterance(line)
+        verb = "asked" if norm_line.endswith("?") else "said"
         lead_cue = '"' if not history else 'Lily said, "'
-        cur = f'"{line}" {verb} James.\n{lead_cue}'
+        cur = f'"{norm_line}" {verb} James.\n{lead_cue}'
         budget = pg.spec.L - 84
         used = len(pg.tokenizer.encode(cur))
         kept: List[str] = []
-        for pu, pv, pk in reversed(history):
-            seg = f'"{pu}" {pv} James.\nLily said, "{pk}"\n'
+        n_hist = len(history)
+        for rev_i, (pu, pv, pk) in enumerate(reversed(history)):
+            orig_idx = n_hist - 1 - rev_i
+            lily_turn = f'"{pk}" said Lily.\n' if orig_idx == 0 else f'Lily said, "{pk}"\n'
+            seg = f'"{pu}" {pv} James.\n{lily_turn}'
             sl = len(pg.tokenizer.encode(seg))
             if used + sl > budget:
                 break
@@ -718,14 +735,14 @@ def run_repl(pg: BigLilyPlayground) -> None:
             pg.params = old_p
             chosen_rep = rep_m if pg.active_campus == "mac" else rep_c
             if chosen_rep:
-                history.append((line, verb, chosen_rep))
+                history.append((norm_line, verb, chosen_rep))
         else:
             tag_out = f"Mac-High L={pg.spec.L}" if pg.active_campus == "mac" else f"CUDA-Uni L={pg.spec.L}"
             sys.stdout.write(f"{pg.persona_title()} [{tag_out}] > ")
             sys.stdout.flush()
             rep = pg.stream_reply(full_p, stop_on_quote=True)
             if rep:
-                history.append((line, verb, rep))
+                history.append((norm_line, verb, rep))
 
 
 def main() -> int:
