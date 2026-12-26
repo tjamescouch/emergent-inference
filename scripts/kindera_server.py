@@ -2306,16 +2306,18 @@ class BigBabyTalkKinderaEngine:
             st["passages_trained"] = int(st["passages_trained"]) + passages_in_slice
             st["tokens_trained"] = int(st["tokens_trained"]) + tokens_in_slice
 
+            full_last_ids = list(tok.encode(last_passage))[:L_max] if last_passage else []
             self._record_context_snapshot_unlocked(
                 kind=f"corpus_train:{ckey}",
                 model=self._canonical_model_id_unlocked(),
                 context_limit=L_max,
-                tight_kv=len(tok.encode(last_passage[-600:])) if last_passage else 0,
-                raw_prompt=last_passage[:1200],
-                ctx_ids=tok.encode(last_passage[:600])[:96] if last_passage else [],
+                tight_kv=L_max,
+                raw_prompt=last_passage,
+                ctx_ids=full_last_ids,
                 out_ids=[],
                 messages=[{"role": "system", "content": f"Timed Corpus Study ({last_source})"}],
                 output_text=f"NLL {last_nll:.4f} nats/tok (PPL {math.exp(min(10.0, max(0.0, last_nll))):.2f})",
+                untrimmed_count=len(tok.encode(last_passage)) if last_passage else 0,
             )
 
             saved_disk = None
