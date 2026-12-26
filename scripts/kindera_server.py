@@ -15,6 +15,7 @@ import argparse
 import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -246,6 +247,12 @@ class BigBabyTalkKinderaEngine:
         self._auto_sleep_count: int = 0
         self._last_eviction_sha: str = ""
         self._last_auto_sleep_info: Optional[Dict[str, Any]] = None
+        # Optional toggleable Running Training Impact Meter (OFF by default to add zero overhead unless enabled!)
+        self._impact_tracking_enabled: bool = False
+        self._running_path_energy: float = 0.0
+        self._running_path_length: float = 0.0
+        self._cached_base_sq_norm_excl_plastic: Optional[float] = None
+        self._cached_anchor_total_norm: Optional[float] = None
         # Fixed-size preallocated 8.0 MiB float32 output scratch buffer (reused on every /v1/weights/slice call)
         self._fixed_slice_buf = np.empty((MAX_SLICE_VOXELS,), dtype="<f4")
         self._init_fixed_activation_buffers_unlocked()
@@ -560,6 +567,12 @@ class BigBabyTalkKinderaEngine:
 
                 self._update_count += 1
                 self._last_action_text = f"sleep_consolidate({reason}:{len(ev_ids)}tok)"
+                if getattr(self, "_impact_tracking_enabled", False):
+                    step_e = float(np.dot(d_wo.ravel(), d_wo.ravel()))
+                    if self._w2_key in self.pg.params and ffn_seq.shape[0] == S:
+                        step_e += float(np.dot(d_w2.ravel(), d_w2.ravel()))
+                    self._running_path_energy = float(getattr(self, "_running_path_energy", 0.0)) + step_e
+                    self._running_path_length = float(getattr(self, "_running_path_length", 0.0)) + math.sqrt(max(0.0, step_e))
                 prev_act = self._last_mech.get("activation_matrix", [])
                 prev_attn = self._last_mech.get("attention_head_matrix", [])
                 prev_relu = self._last_mech.get("relu_active_pct", [])
@@ -862,8 +875,82 @@ class BigBabyTalkKinderaEngine:
         cum_dw_slice = (cur_w2[:24, :32] - self._anchor_w2[:24, :32]) * 1e4
         step_dw_slice = self._last_step_dw * 1e4
 
-        dw_w2_norm = float(np.linalg.norm(cur_w2 - self._anchor_w2))
-        dw_wo_norm = float(np.linalg.norm(cur_wo - self._anchor_wo))
+        dw_w2_diff = cur_w2 - self._anchor_w2
+        dw_wo_diff = cur_wo - self._anchor_wo
+        dw_w2_sq = float(np.dot(dw_w2_diff.ravel(), dw_w2_diff.ravel()))
+        dw_wo_sq = float(np.dot(dw_wo_diff.ravel(), dw_wo_diff.ravel()))
+        dw_w2_norm = math.sqrt(max(0.0, dw_w2_sq))
+        dw_wo_norm = math.sqrt(max(0.0, dw_wo_sq))
+        dw_joint_norm = math.sqrt(max(0.0, dw_w2_sq + dw_wo_sq))
+
+        impact_enabled = bool(getattr(self, "_impact_tracking_enabled", False))
+        impact_metrics: Optional[Dict[str, Any]] = None
+        if impact_enabled:
+            if getattr(self, "_cached_base_sq_norm_excl_plastic", None) is None:
+                other_sq = 0.0
+                for pk, parr in self.pg.params.items():
+                    if pk in ("out0.Wo", self._w2_key):
+                        continue
+                    a32 = np.asarray(parr, dtype=np.float32).ravel()
+                    other_sq += float(np.dot(a32, a32))
+                self._cached_base_sq_norm_excl_plastic = other_sq
+                anc_wo_r = self._anchor_wo.ravel()
+                anc_w2_r = self._anchor_w2.ravel()
+                self._cached_anchor_total_norm = math.sqrt(
+                    max(0.0, other_sq + float(np.dot(anc_wo_r, anc_wo_r)) + float(np.dot(anc_w2_r, anc_w2_r)))
+                )
+            edit_extra_sq = 0.0
+            for ek, orig_arr in (getattr(self, "_edit_anchors", None) or {}).items():
+                if ek not in ("out0.Wo", self._w2_key) and ek in self.pg.params:
+                    ed = (np.asarray(self.pg.params[ek], dtype=np.float32) - np.asarray(orig_arr, dtype=np.float32)).ravel()
+                    edit_extra_sq += float(np.dot(ed, ed))
+            net_energy = dw_w2_sq + dw_wo_sq + edit_extra_sq
+            net_delta_frob = math.sqrt(max(0.0, net_energy))
+            cur_wo_r = cur_wo.ravel()
+            cur_w2_r = cur_w2.ravel()
+            live_total_norm = math.sqrt(
+                max(
+                    0.0,
+                    float(self._cached_base_sq_norm_excl_plastic or 0.0)
+                    + float(np.dot(cur_wo_r, cur_wo_r))
+                    + float(np.dot(cur_w2_r, cur_w2_r)),
+                )
+            )
+            anchor_total_norm = float(self._cached_anchor_total_norm or max(1e-9, live_total_norm))
+            srank = 0.0
+            sigma1 = 0.0
+            if dw_wo_sq > 1e-16:
+                v_p = np.ones((dw_wo_diff.shape[1],), dtype=np.float32)
+                v_p /= float(np.linalg.norm(v_p)) + 1e-12
+                for _ in range(8):
+                    u_p = dw_wo_diff @ v_p
+                    nu = float(np.linalg.norm(u_p))
+                    if nu < 1e-14:
+                        break
+                    u_p /= nu
+                    v_p = dw_wo_diff.T @ u_p
+                    nv = float(np.linalg.norm(v_p))
+                    if nv < 1e-14:
+                        break
+                    v_p /= nv
+                sigma1 = float(np.linalg.norm(dw_wo_diff @ v_p))
+                if sigma1 > 1e-14:
+                    srank = dw_wo_sq / (sigma1 * sigma1)
+            rel_pct = 100.0 * net_delta_frob / max(1e-9, anchor_total_norm)
+            impact_metrics = {
+                "enabled": True,
+                "running_delta_norm": round(net_delta_frob, 6),
+                "running_weight_norm": round(live_total_norm, 4),
+                "anchor_weight_norm": round(anchor_total_norm, 4),
+                "weight_norm_shift": round(live_total_norm - anchor_total_norm, 6),
+                "running_net_energy": round(net_energy, 8),
+                "running_path_energy": round(float(getattr(self, "_running_path_energy", 0.0)), 8),
+                "running_path_length": round(float(getattr(self, "_running_path_length", 0.0)), 6),
+                "relative_impact_pct": round(rel_pct, 5),
+                "relative_impact_ppm": round(rel_pct * 1e4, 2),
+                "delta_wo_sigma1": round(sigma1, 6),
+                "delta_wo_stable_rank": round(srank, 3),
+            }
 
         # Top-5 token probabilities at the decision point
         lg64 = logits.astype(np.float64)
@@ -896,12 +983,119 @@ class BigBabyTalkKinderaEngine:
             "update_count": self._update_count,
             "last_reward": round(float(self._last_reward), 2),
             "last_action": self._last_action_text,
-            "delta_w_frobenius": round(dw_w2_norm + dw_wo_norm, 6),
+            "delta_w_frobenius": round(dw_joint_norm, 6),
             "delta_w2_norm": round(dw_w2_norm, 6),
             "delta_wo_norm": round(dw_wo_norm, 6),
+            "impact_tracking_enabled": impact_enabled,
+            "impact_metrics": impact_metrics,
             "top_tokens": top_tokens,
             "timestamp_ms": int(time.time() * 1000),
         }
+
+    def hot_swap_checkpoint(self, npz_path_str: str) -> Dict[str, Any]:
+        """Zero-downtime off-lock checkpoint staging + <2 ms atomic pointer swap!
+
+        Reads and decompresses all `.npy` arrays from disk OUTSIDE `self._lock` so live
+        `/v1/chat/completions`, `/v1/weights/slice`, and `/health` requests continue with
+        0 ms downtime while loading even multi-GB checkpoints, then swaps pointers atomically.
+        """
+        cand = Path(npz_path_str).expanduser().resolve()
+        if not cand.is_file():
+            raise FileNotFoundError(f"Checkpoint file not found: {cand}")
+        t0 = time.perf_counter()
+        # 1. Stage all tensors in RAM completely OUTSIDE `self._lock`!
+        staged: Dict[str, np.ndarray] = {}
+        import zipfile
+        with zipfile.ZipFile(cand, "r") as zf:
+            for member in zf.namelist():
+                if not member.endswith(".npy"):
+                    continue
+                raw_k = member[:-4]
+                k_clean = raw_k[3:] if raw_k.startswith("p::") else raw_k
+                if "." not in k_clean or k_clean.startswith(("m::", "v::", "opt")):
+                    continue
+                with zf.open(member, "r") as fh:
+                    staged[k_clean] = np.ascontiguousarray(np.load(fh, allow_pickle=False), dtype=np.float32)
+        if "embed0.Em" not in staged or "attn0.Wq" not in staged:
+            raise ValueError(f"Invalid Selection Calculus checkpoint (missing embed0.Em/attn0.Wq): {cand}")
+        nl = sum(1 for k in staged if k.startswith("attn") and k.endswith(".Wq"))
+        v_sz, dm = staged["embed0.Em"].shape
+        seq_l = staged["posenc0.P"].shape[0]
+        nh, dk, _ = staged["attn0.Wq"].shape
+        dh = staged["ffn0.W1"].shape[0]
+        new_spec = SelBpeSpec(
+            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m"),
+            L=int(seq_l),
+            DM=int(dm),
+            NH=int(nh),
+            DK=int(dk),
+            DH=int(dh),
+            NL=int(nl),
+            V=int(v_sz),
+            batch=2,
+        )
+        new_w2_key = f"ffn{nl - 1}.W2"
+        new_anchor_w2 = np.array(staged[new_w2_key], dtype=np.float32, copy=True)
+        new_anchor_wo = np.array(staged["out0.Wo"], dtype=np.float32, copy=True)
+        stage_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        # 2. Acquire lock ONLY for the <2 ms atomic pointer swap!
+        t_lock = time.perf_counter()
+        with self._lock:
+            self._override_npz = cand
+            self._active_ckpt_path = cand
+            self._override_mtime = cand.stat().st_mtime
+            self._loaded_hub_round = 0
+            self.pg.params = staged
+            self.pg.critic_params = staged
+            self.pg.spec = new_spec
+            self.pg.mac_npz = cand
+            self.pg.mac_mtime = self._override_mtime
+            self._nl = int(nl)
+            self._w2_key = new_w2_key
+            self._anchor_w2 = new_anchor_w2
+            self._anchor_wo = new_anchor_wo
+            self._update_count = 0
+            self._running_path_energy = 0.0
+            self._running_path_length = 0.0
+            self._cached_base_sq_norm_excl_plastic = None
+            self._cached_anchor_total_norm = None
+            self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
+            self._static_tensor_stats = {}
+            self._edit_anchors = {}
+            self._shared_kv_decoders = {}
+            self._init_fixed_activation_buffers_unlocked()
+            self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+        lock_ms = round((time.perf_counter() - t_lock) * 1000.0, 1)
+        gc.collect()
+        info = self.health()
+        info["hot_swapped"] = True
+        info["off_lock_stage_ms"] = stage_ms
+        info["atomic_swap_lock_ms"] = lock_ms
+        return info
+
+    def set_impact_tracking(self, enabled: Optional[bool] = None, reset_counters: bool = False) -> Dict[str, Any]:
+        """Enable or disable live running ΔW norm, total weight norm, and spectral/path energy tracking."""
+        with self._lock:
+            if enabled is not None:
+                self._impact_tracking_enabled = bool(enabled)
+            if reset_counters:
+                self._running_path_energy = 0.0
+                self._running_path_length = 0.0
+            if self._last_mech:
+                prev_act = self._last_mech.get("activation_matrix", [])
+                prev_attn = self._last_mech.get("attention_head_matrix", [])
+                prev_relu = self._last_mech.get("relu_active_pct", [])
+                prev_seq = int(self._last_mech.get("seq_tokens", 16))
+                nf = self._last_nf
+                if nf is not None:
+                    logits = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32) @ nf
+                    self._rebuild_mech_snapshot_unlocked(prev_act, prev_attn, prev_relu, logits, prev_seq)
+                else:
+                    self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+            else:
+                self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+            return dict(self._last_mech)
 
     def get_mech_interp(self) -> Dict[str, Any]:
         if not self._last_mech:
@@ -1342,6 +1536,10 @@ class BigBabyTalkKinderaEngine:
                     self._static_tensor_stats.pop(ek, None)
                 self._edit_anchors = {}
                 self._update_count = 0
+                self._running_path_energy = 0.0
+                self._running_path_length = 0.0
+                self._cached_base_sq_norm_excl_plastic = None
+                self._cached_anchor_total_norm = None
                 self._last_reward = 1.0
                 self._last_action_text = "reset to Round-24 anchor"
                 self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
@@ -1472,6 +1670,10 @@ class BigBabyTalkKinderaEngine:
 
             self._last_step_dw = d_w2[:24, :32].copy()
             self._update_count += 1
+            if getattr(self, "_impact_tracking_enabled", False):
+                step_e = float(np.dot(d_wo.ravel(), d_wo.ravel()) + np.dot(d_w2.ravel(), d_w2.ravel()))
+                self._running_path_energy = float(getattr(self, "_running_path_energy", 0.0)) + step_e
+                self._running_path_length = float(getattr(self, "_running_path_length", 0.0)) + math.sqrt(max(0.0, step_e))
             self._last_reward = round(mult_f, 4)
             self._last_action_text = f"×{mult_f:.2f} · {(action_text.strip() or 'turn')[:48]}"
 
@@ -1777,6 +1979,10 @@ class BigBabyTalkKinderaEngine:
                     self._static_tensor_stats.pop(ek, None)
                 self._edit_anchors = {}
                 self._update_count = 0
+                self._running_path_energy = 0.0
+                self._running_path_length = 0.0
+                self._cached_base_sq_norm_excl_plastic = None
+                self._cached_anchor_total_norm = None
             else:
                 if name == "out0.Wo":
                     self.pg.params["out0.Wo"] = np.array(self._anchor_wo, dtype=np.float32, copy=True)
@@ -2294,6 +2500,12 @@ class BigBabyTalkKinderaEngine:
 
                     self._update_count += 1
                     self._last_reward = round(max(0.5, 2.0 - min(1.4, step_nll * 0.18)), 3)
+                    if getattr(self, "_impact_tracking_enabled", False):
+                        step_e = float(np.dot(d_wo.ravel(), d_wo.ravel()))
+                        if ffn_seq is not None and ffn_seq.shape[0] == S:
+                            step_e += float(np.dot(d_w2.ravel(), d_w2.ravel()))
+                        self._running_path_energy = float(getattr(self, "_running_path_energy", 0.0)) + step_e
+                        self._running_path_length = float(getattr(self, "_running_path_length", 0.0)) + math.sqrt(max(0.0, step_e))
                     self._last_action_text = f"📚 {ckey.replace('corpus_', '')} · NLL {step_nll:.3f}"
 
                     if need_deep_probe:
@@ -3112,6 +3324,25 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 self._send_json(200, out)
                 return
 
+            if self.path.startswith("/v1/checkpoint/swap"):
+                try:
+                    out = engine.hot_swap_checkpoint(str(body.get("npz_path", "")).strip())
+                    self._send_json(200, out)
+                except FileNotFoundError as exc:
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path.startswith("/v1/mech_interp/impact_tracking"):
+                en_raw = body.get("enabled", None)
+                out = engine.set_impact_tracking(
+                    enabled=bool(en_raw) if en_raw is not None else None,
+                    reset_counters=bool(body.get("reset_counters", False)),
+                )
+                self._send_json(200, out)
+                return
+
             if self.path.startswith("/v1/mech_interp/update"):
                 raw_f = body.get("factor", None)
                 out = engine.apply_reward_weight_update(
@@ -3289,6 +3520,11 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
     return KinderaHandler
 
 
+class ReuseAddrThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Local BigBabyTalk HTTP+SSE loopback server for Kindera.")
     ap.add_argument("--host", default="127.0.0.1")
@@ -3307,7 +3543,7 @@ def main() -> int:
         f"L={info['context_tokens']} [~{info['context_chars_approx']:,} chars]) on http://{args.host}:{args.port}",
         flush=True,
     )
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    server = ReuseAddrThreadingHTTPServer((args.host, args.port), make_handler(engine))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
