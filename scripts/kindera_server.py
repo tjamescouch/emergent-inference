@@ -2630,6 +2630,7 @@ class BigBabyTalkKinderaEngine:
             )
             tok = self.pg.tokenizer
             all_prompt_ids = tok.encode(prompt_str)
+            evicted_msg_tok_n = len(tok.encode(evicted_msg_text)) if evicted_msg_text else 0
             max_ctx_keep = L - cap_new - 2
             extra_evicted = ""
             if len(all_prompt_ids) > max_ctx_keep:
@@ -2864,7 +2865,7 @@ class BigBabyTalkKinderaEngine:
                 top_p=top_p,
                 max_new_tokens=cap_new,
                 scored_options=None,
-                untrimmed_count=len(all_prompt_ids),
+                untrimmed_count=len(all_prompt_ids) + evicted_msg_tok_n,
             )
             return canonical_model, prompt_tokens, best_pieces
 
