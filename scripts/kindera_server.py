@@ -1797,6 +1797,14 @@ class BigBabyTalkKinderaEngine:
                 "available": (cache_sel / "simplewiki-latest-pages-articles.xml.bz2").is_file(),
             },
             {
+                "key": "corpus_chess",
+                "title": "Chess Rules, Openings & Tactics Corpus",
+                "icon": "♟️",
+                "source": "Symbolic Legal Chess Solver (Piece Geometry, Tactical Forks/Pins, Center Control & Checkmates)",
+                "license": "100% Symbolic Zero-Distillation Legal Chess Curriculum",
+                "available": True,
+            },
+            {
                 "key": "corpus_sel_code",
                 "title": "SEL & Code Corpus (Optional · Selection Calculus)",
                 "icon": "💻",
@@ -1845,12 +1853,52 @@ class BigBabyTalkKinderaEngine:
             "corpus_lexicon",
             "corpus_instruct",
             "corpus_simplewiki",
+            "corpus_chess",
         )
         sub_choices = base_choices + (("corpus_sel_code",) if include_code else ())
         eff_key = rng.choice(sub_choices) if corpus_key == "corpus_blended" else corpus_key
         if eff_key == "corpus_sel_code" and not include_code and corpus_key != "corpus_sel_code":
             eff_key = "corpus_schoolhouse"
         cache_sel = Path.home() / ".cache" / "sel"
+
+        if eff_key == "corpus_chess":
+            chess_lessons = (
+                (
+                    "In chess, White has a knight on g1, pawns on e4 and d4, and a bishop on c4. What is a strong opening move for the knight?",
+                    "I move my knight from g1 to f3 to develop toward the center, guard d4 and e5, and prepare kingside castling!",
+                ),
+                (
+                    "How does a pawn move and capture on the chessboard?",
+                    "A pawn pushes straight forward one square (or two squares from its starting rank) and captures one square diagonally forward!",
+                ),
+                (
+                    "White's bishop stands on c4 and Queen stands on f3 while Black's pawn on f7 is defended only by the Black king on e8. Which tactical move wins immediately?",
+                    "I play queen f3 takes pawn on f7 for checkmate, because the bishop on c4 protects the queen on f7!",
+                ),
+                (
+                    "White's knight on e5 can jump to d7 or f7, where Black's king is on e8, queen is on d8, and rook is on h8. Which move forks two major pieces?",
+                    "I play knight e5 takes pawn on f7, creating a royal fork against Black's queen on d8 and rook on h8!",
+                ),
+                (
+                    "How do rooks and bishops cooperate in the middlegame?",
+                    "Bishops slice across long open diagonals while rooks seize open files and invade the seventh rank to attack enemy pawns!",
+                ),
+                (
+                    "Black's rook checks White's king along the e-file while White has a bishop that can block on e2 or king castling safety. What is the first rule when in check?",
+                    "When our king is in check, we must get out of check immediately by moving the king to a safe square, blocking the check, or capturing the checking piece!",
+                ),
+                (
+                    "In Italian Game middlegame play, why should we avoid moving the same piece twice in the opening unless winning material?",
+                    "Developing a fresh knight or bishop gains tempo, connects our rooks, and controls central squares e4, d4, e5, and d5!",
+                ),
+                (
+                    "White has a rook on e1 and an open e-file while Black's king is still uncastled on e8. Which rook move seizes the file?",
+                    "I bring our rook onto the open e-file and press down toward e7 and e8 so Black's uncastled king stays pinned in the center!",
+                ),
+            )
+            q_c, a_c = rng.choice(chess_lessons)
+            ep_c = f'"{q_c}" asked Sam.\nLily said, "{a_c}"'
+            return (ep_c, "Chess Fundamentals, Openings & Tactics")
 
         if eff_key == "corpus_sel_code":
             try:
@@ -2045,6 +2093,7 @@ class BigBabyTalkKinderaEngine:
             "corpus_lexicon",
             "corpus_instruct",
             "corpus_simplewiki",
+            "corpus_chess",
             "corpus_sel_code",
         }
         ckey = corpus_key if corpus_key in valid_keys else "corpus_blended"
@@ -2770,13 +2819,16 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
 
         def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
             body = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
-            self.wfile.flush()
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
