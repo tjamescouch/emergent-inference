@@ -589,6 +589,13 @@ class BigBabyTalkKinderaEngine:
         self._last_nf = None
         self._last_ffn_act = None
         self._prev_live_act_tensors = {}
+        shared_decs = getattr(self, "_shared_kv_decoders", None)
+        if isinstance(shared_decs, dict):
+            for dec_inst in shared_decs.values():
+                try:
+                    dec_inst.clear_prefix_cache()
+                except Exception:
+                    pass
         bufs = getattr(self, "_live_act_buffers", None)
         if isinstance(bufs, dict):
             for arr in bufs.values():
@@ -2472,6 +2479,34 @@ class BigBabyTalkKinderaEngine:
                 "history": list(reversed(hist)),
             }
 
+    def _get_shared_kv_decoder_unlocked(
+        self,
+        params: Dict[str, np.ndarray],
+        L: int,
+        canonical_model: str,
+    ) -> BpeSelKVCacheDecoder:
+        """Return a persistent KV-cache decoder per model (zero 3.77 GB weight copy per turn + incremental prefix KV reuse!)."""
+        decs = getattr(self, "_shared_kv_decoders", None)
+        if not isinstance(decs, dict):
+            decs = {}
+            self._shared_kv_decoders = decs
+        ckpt_sig = (
+            int(getattr(self, "_loaded_hub_round", 0)),
+            float(getattr(self, "_override_mtime", 0.0)),
+            len(getattr(self, "_edit_anchors", None) or {}),
+        )
+        prev_sig = getattr(self, "_shared_kv_ckpt_sig", None)
+        if prev_sig != ckpt_sig:
+            decs.clear()
+            self._shared_kv_ckpt_sig = ckpt_sig
+        dec = decs.get(canonical_model)
+        if dec is None or dec.max_seq < L:
+            dec = BpeSelKVCacheDecoder(params, max_seq=L, dtype=np.float32)
+            decs[canonical_model] = dec
+        else:
+            dec.sync_readout_weights(params)
+        return dec
+
     def score_options(
         self,
         prompt_text: str,
@@ -2504,11 +2539,11 @@ class BigBabyTalkKinderaEngine:
                 self._consolidate_evicted_text_unlocked(ev_slice, reason="score_options_window_slide")
             p_trim = p_ids[-max_p_keep:] or [0]
 
-            dec = BpeSelKVCacheDecoder(params, max_seq=L_use, dtype=np.float32)
-            root_logits = np.asarray(dec.prefill(p_trim), dtype=np.float64)
+            dec = self._get_shared_kv_decoder_unlocked(params, L, canonical_model)
+            root_logits = np.asarray(dec.prefill_cached(p_trim), dtype=np.float64)
             root_pos = int(dec.pos)
-            root_k = [kc[:root_pos].copy() for kc in dec.k_cache]
-            root_v = [vc[:root_pos].copy() for vc in dec.v_cache]
+            root_k = [kc[:, :root_pos, :].copy() for kc in dec.k_cache]
+            root_v = [vc[:, :root_pos, :].copy() for vc in dec.v_cache]
 
             def _log_softmax(row: np.ndarray) -> np.ndarray:
                 m = float(np.max(row))
@@ -2534,18 +2569,23 @@ class BigBabyTalkKinderaEngine:
                         p_len = root_pos + len(parent_pref)
                         dec.pos = p_len
                         for li in range(dec.nl):
-                            dec.k_cache[li][:p_len] = pk[li]
-                            dec.v_cache[li][:p_len] = pv[li]
+                            dec.k_cache[li][:, :p_len, :] = pk[li]
+                            dec.v_cache[li][:, :p_len, :] = pv[li]
                         nxt_lg = np.asarray(dec.step_token(int(pref[-1])), dtype=np.float64)
                         new_len = int(dec.pos)
                         trie_cache[pref] = (
                             _log_softmax(nxt_lg),
-                            [kc[:new_len].copy() for kc in dec.k_cache],
-                            [vc[:new_len].copy() for vc in dec.v_cache],
+                            [kc[:, :new_len, :].copy() for kc in dec.k_cache],
+                            [vc[:, :new_len, :].copy() for vc in dec.v_cache],
                         )
                     lp_vec, _, _ = trie_cache[pref]
                     ll += float(lp_vec[c_ids[depth_idx]])
                 scores.append(ll / float(len(c_ids)))
+            # Restore prompt prefix K/V after trie scratch mutations
+            for li in range(dec.nl):
+                dec.k_cache[li][:, :root_pos, :] = root_k[li]
+                dec.v_cache[li][:, :root_pos, :] = root_v[li]
+            dec._cached_ids = np.asarray(p_trim, dtype=np.int64).copy()
 
             arr_sc = np.asarray(scores, dtype=np.float64)
             # Apply anti-repeat penalty to options recently picked across turns so she doesn't lock onto 1 static move!
@@ -2646,8 +2686,8 @@ class BigBabyTalkKinderaEngine:
             prompt_tokens = len(ctx_ids)
             tight_seq = min(L, max(64, prompt_tokens + cap_new + 4))
 
-            dec = BpeSelKVCacheDecoder(params, max_seq=tight_seq, dtype=np.float32)
-            prefill_logits = dec.prefill(ctx_ids)
+            dec = self._get_shared_kv_decoder_unlocked(params, L, canonical_model)
+            prefill_logits = dec.prefill_cached(ctx_ids)
             prefill_pos = int(dec.pos)
             rng = np.random.default_rng()
 
