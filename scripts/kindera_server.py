@@ -108,8 +108,8 @@ def _format_kindera_messages_with_eviction(
     reserve_new_tokens: int = 96,
     speaker_name: str = "James",
 ) -> Tuple[str, str]:
-    """Translate Kindera messages into native-BPE turns AND return any older turns about to slide out of the window."""
-    turns: List[Tuple[str, str, str | None]] = []
+    """Translate Kindera messages into native-BPE turns AND return any older dialogue turns about to slide out of the window."""
+    turns: List[Tuple[str, str, str | None, bool]] = []
     pending_user: str | None = None
     pending_verb: str = "said"
 
@@ -129,11 +129,11 @@ def _format_kindera_messages_with_eviction(
             if content:
                 if content.startswith("[Earlier:") and len(content) <= 240:
                     note = _normalize_chat_utterance(content.strip("[]"))
-                    turns.append((note, "said", "Okay, I remember."))
+                    turns.append((note, "said", "Okay, I remember.", True))
                 else:
                     sys_note = _normalize_chat_utterance(content[:600])
                     if sys_note:
-                        turns.append((sys_note, "said", "Okay, I understand."))
+                        turns.append((sys_note, "said", "Okay, I understand.", False))
             continue
 
         if role == "user":
@@ -149,17 +149,17 @@ def _format_kindera_messages_with_eviction(
             compact = " ".join(content.split())[:420]
             obs = _normalize_chat_utterance(f"Tool {t_name} returned: {compact}")
             if pending_user is not None:
-                turns.append((pending_user, pending_verb, "Let me check that."))
+                turns.append((pending_user, pending_verb, "Let me check that.", True))
             pending_user = obs
             pending_verb = "said"
         elif role == "assistant":
             clean_a = " ".join(content.replace('"', "'").split())
             if pending_user is not None:
                 if clean_a:
-                    turns.append((pending_user, pending_verb, clean_a))
+                    turns.append((pending_user, pending_verb, clean_a, True))
                     pending_user = None
             elif clean_a:
-                turns.append(("Go on.", "said", clean_a))
+                turns.append(("Go on.", "said", clean_a, True))
 
     if pending_user is None:
         pending_user = "Hello."
@@ -173,7 +173,7 @@ def _format_kindera_messages_with_eviction(
     evicted: List[str] = []
     n_hist = len(turns)
     overflowed = False
-    for rev_i, (pu, pv, pk) in enumerate(reversed(turns)):
+    for rev_i, (pu, pv, pk, is_distillable) in enumerate(reversed(turns)):
         orig_idx = n_hist - 1 - rev_i
         pk_txt = pk or "Okay."
         lily_turn = f'"{pk_txt}" said Lily.\n' if orig_idx == 0 else f'Lily said, "{pk_txt}"\n'
@@ -185,7 +185,8 @@ def _format_kindera_messages_with_eviction(
                 used += sl
                 continue
             overflowed = True
-        evicted.append(seg)
+        if is_distillable:
+            evicted.append(seg)
     kept.reverse()
     evicted.reverse()
     return ("".join(kept) + cur, "".join(evicted))
@@ -567,92 +568,321 @@ class BigBabyTalkKinderaEngine:
         except Exception:
             pass
 
+    @staticmethod
+    def _build_distillation_rehearsal_blocks(clean_ev: str) -> List[Tuple[str, Optional[str]]]:
+        """Extract `(full_bpe_block, high_weight_answer_span)` blocks so declarative facts in evicted context
+        are rehearsed in both conversational and post-flush zero-context Q&A retrieval formats."""
+        blocks: List[Tuple[str, Optional[str]]] = [(clean_ev, None)]
+        seen_keys = set()
+        # Normalize inner quotes from BPE lines (`"..." said James.` / `Lily said, "..."`) to inspect plain statements
+        plain_lines: List[str] = []
+        for raw_ln in clean_ev.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            m_lily = re.match(r'^Lily said,\s*"(.+)"\s*$', ln) or re.match(r'^"(.+)"\s+said Lily\.\s*$', ln)
+            m_usr = re.match(r'^"(.+)"\s+(?:said|asked)\s+[A-Za-z]+\.\s*$', ln)
+            m_colon = re.match(r'^(?:James|Sam|User|Lily)\s*:\s*(.+)$', ln, flags=re.I)
+            if m_lily:
+                plain_lines.append(m_lily.group(1).strip())
+            elif m_usr:
+                plain_lines.append(m_usr.group(1).strip())
+            elif m_colon:
+                plain_lines.append(m_colon.group(1).strip())
+            else:
+                plain_lines.append(ln)
+
+        joined_plain = "\n".join(plain_lines)
+        fact_patterns = (
+            # `'glintbell' means a small silver harbor bell` / `A zephbell is a copper lighthouse chime`
+            (
+                re.compile(
+                    r"(?:remember(?:\s+that)?[:,\s]+|learn(?:\s+and\s+remember)?(?:\s+this\s+definition)?[:,\s]+)?(?:a|an)\s+['\"]?([A-Za-z][A-Za-z0-9_-]{2,28})['\"]?\s+(?:is|means)\s+([^.!?\n]{4,120})",
+                    flags=re.I,
+                ),
+                "def",
+            ),
+            (
+                re.compile(
+                    r"['\"]([A-Za-z][A-Za-z0-9_-]{2,28})['\"]\s+(?:means|is\s+defined\s+as|is)\s+([^.!?\n]{4,120})",
+                    flags=re.I,
+                ),
+                "def",
+            ),
+            # `my secret codeword is cobalt-falcon` / `our favorite planet is Saturn` / `the passcode is emerald-otter`
+            (
+                re.compile(
+                    r"(?:remember(?:\s+that)?[:,\s]+)?\b(my|our|the)\s+([A-Za-z][A-Za-z0-9_ -]{1,32}?)\s+is\s+([^.!?\n]{2,90})",
+                    flags=re.I,
+                ),
+                "attr",
+            ),
+        )
+        for pat, kind in fact_patterns:
+            for m in pat.finditer(joined_plain):
+                if kind == "def":
+                    subj = m.group(1).strip(" '\"")
+                    val = m.group(2).strip(" '\".,!;")
+                    if subj.lower() in {"what", "which", "that", "this", "there", "here", "word", "sentence"}:
+                        continue
+                    if "?" in val or len(val) < 3:
+                        continue
+                    key = ("def", subj.lower())
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    ans = f"A {subj} is {val}."
+                    blocks.append((f'"What is a {subj}?" asked James.\n"{ans}"', ans))
+                    blocks.append((f'"What is {subj}?" asked James.\nLily said, "{ans}"', ans))
+                else:
+                    det = m.group(1).strip().lower()
+                    attr = re.sub(r"\s+", " ", m.group(2).strip(" '\""))
+                    val = m.group(3).strip(" '\".,!;")
+                    if "?" in val or attr.lower() in {"name", "turn", "move", "choice", "word"}:
+                        continue
+                    key = ("attr", attr.lower())
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    q_det = "your" if det == "my" else det
+                    ans_det = "Your" if det == "my" else ("Our" if det == "our" else "The")
+                    ans = f"{ans_det} {attr} is {val}."
+                    blocks.append((f'"What is {q_det} {attr}?" asked James.\n"{ans}"', ans))
+                    blocks.append((f'"What is {q_det} {attr}?" asked James.\nLily said, "{ans}"', ans))
+                if len(seen_keys) >= 6:
+                    break
+        return blocks
+
+    def _forward_last_layer_states_unlocked(
+        self, token_ids: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Run exact `NL`-layer causal forward pass over `token_ids` (`<= L`) and return `(h_pre_ffn_last, ffn_act_last, b2_last)`."""
+        params = self.pg.params
+        T = int(token_ids.shape[0])
+        nl = int(self.pg.spec.NL)
+        Em = np.asarray(params["embed0.Em"], dtype=np.float32)
+        P = np.asarray(params["posenc0.P"], dtype=np.float32)
+        dm = int(Em.shape[1])
+        nh, dk, _ = params["attn0.Wq"].shape
+        hd = int(nh * dk)
+        inv_sqrt_dk = np.float32(1.0 / (dk ** 0.5))
+        h = Em[token_ids] + P[:T]
+        future = np.triu(np.ones((T, T), dtype=bool), 1)[None, :, :]
+        h_pre_last = h
+        act_last = np.zeros((T, params[f"ffn{nl - 1}.W2"].shape[1]), dtype=np.float32)
+        b2_last = np.asarray(params[f"ffn{nl - 1}.b2"], dtype=np.float32)
+
+        for b in range(nl):
+            n1 = _layernorm_np(h)
+            Wq = np.asarray(params[f"attn{b}.Wq"], dtype=np.float32).reshape(hd, dm)
+            Wk = np.asarray(params[f"attn{b}.Wk"], dtype=np.float32).reshape(hd, dm)
+            Wv = np.asarray(params[f"attn{b}.Wv"], dtype=np.float32).reshape(hd, dm)
+            Wo = np.asarray(params[f"attn{b}.Wo"], dtype=np.float32).transpose(1, 0, 2).reshape(dm, hd)
+            q = (n1 @ Wq.T).reshape(T, nh, dk).transpose(1, 0, 2)
+            k = (n1 @ Wk.T).reshape(T, nh, dk).transpose(1, 0, 2)
+            v = (n1 @ Wv.T).reshape(T, nh, dk).transpose(1, 0, 2)
+            scores = ((q @ k.transpose(0, 2, 1)) - np.float32(1e9) * future) * inv_sqrt_dk
+            mx = np.max(scores, axis=-1, keepdims=True)
+            ex = np.exp(scores - mx)
+            probs = ex / np.sum(ex, axis=-1, keepdims=True)
+            att = (probs @ v).transpose(1, 0, 2).reshape(T, hd)
+            h = h + att @ Wo.T
+
+            n2 = _layernorm_np(h)
+            W1 = np.asarray(params[f"ffn{b}.W1"], dtype=np.float32)
+            b1 = np.asarray(params[f"ffn{b}.b1"], dtype=np.float32)
+            act = np.maximum(n2 @ W1.T + b1, np.float32(0.0))
+            if b == nl - 1:
+                h_pre_last = h.copy()
+                act_last = act
+                break
+            W2 = np.asarray(params[f"ffn{b}.W2"], dtype=np.float32)
+            b2 = np.asarray(params[f"ffn{b}.b2"], dtype=np.float32)
+            h = h + act @ W2.T + b2
+
+        return h_pre_last, act_last, b2_last
+
     def _consolidate_evicted_text_unlocked(self, evicted_text: str, reason: str = "context_slide") -> Optional[Dict[str, Any]]:
-        """Automatically consolidate context about to slide out (or Define & Recall pre-sleep teachings) into synaptic weights, DiLoCo inbox, and disk!"""
+        """Distill working/evicted context into synaptic weights (`ffn{NL-1}.W2` + `out0.Wo`), DiLoCo inbox, and disk!"""
         clean_ev = (evicted_text or "").encode("utf-8", errors="replace").decode("utf-8").strip()
         if not clean_ev:
             return None
         import hashlib
-        is_define_recall = "define_and_recall" in (reason or "")
+        is_explicit_sleep = ("define_and_recall" in (reason or "")) or ("manual_force_sleep" in (reason or "")) or ("distill" in (reason or ""))
         ev_sha = hashlib.sha256(clean_ev.encode("utf-8", errors="replace")).hexdigest()[:16]
-        if not is_define_recall and ev_sha == getattr(self, "_last_eviction_sha", ""):
+        if not is_explicit_sleep and ev_sha == getattr(self, "_last_eviction_sha", ""):
             return self._last_auto_sleep_info
         self._last_eviction_sha = ev_sha
 
         tok = self.pg.tokenizer
-        ev_ids = list(tok.encode(clean_ev))[:256]
+        raw_ev_ids = list(tok.encode(clean_ev))[:1024]
         sleep_nll_start: Optional[float] = None
         sleep_nll_end: Optional[float] = None
-        if len(ev_ids) >= 4 and "out0.Wo" in self.pg.params:
-            # Run full 24-layer probe over the consolidating span so `act23.resid` & `act23.ffn` capture exact token transitions
-            probe_span = clean_ev[-520:]
-            probe_ids = np.asarray(tok.encode(probe_span)[-min(512, int(self.pg.spec.L) - 4) :], dtype=np.int64).ravel()
-            self._capture_probe_unlocked(probe_span)
-            bufs = getattr(self, "_live_act_buffers", None)
-            nl = int(self.pg.spec.NL)
-            tail_t = min(int(probe_ids.shape[0]), MAX_ACT_SEQ_TOKENS)
-            if bufs is not None and tail_t >= 3:
-                S = tail_t - 1
-                resid_seq = np.asarray(bufs[f"act{nl - 1}.resid"][:S], dtype=np.float32)
-                ffn_seq = np.asarray(bufs[f"act{nl - 1}.ffn"][:S], dtype=np.float32)
-                nf_seq = _layernorm_np(resid_seq).astype(np.float32)
-                targets = np.asarray(probe_ids[-S:], dtype=np.int64)
-                n_rehearsal = 5 if is_define_recall else 2
-                eff_lr = np.float32(4.2e-4 if is_define_recall else 2.2e-4)
-                max_ball = 0.055
-                row_idx = np.arange(S)
+        windows_distilled = 0
+
+        if len(raw_ev_ids) >= 4 and "out0.Wo" in self.pg.params and self._w2_key in self.pg.params:
+            L_win = max(24, min(int(self.pg.spec.L) - 4, 112))
+            stride_win = max(16, L_win - 24)
+            rehearsal_blocks = self._build_distillation_rehearsal_blocks(clean_ev)
+
+            # Frame/boilerplate token downweighting so distillation allocates synaptic capacity to content & facts!
+            framing_pieces = {
+                "said", "asked", "james", "sam", "lily", "referee", "note",
+                '"', '"\n', "\n", ".", ",", "?", "!", "'", "what",
+            }
+            stop_pieces = {"a", "an", "the", "is", "are", "to", "of", "in", "on", "for", "and", "with", "from", "your", "my"}
+
+            # Precompute forward-pass `(h_pre_ffn[:-1], ffn_seq[:-1], targets[1:], tok_weights)` across ALL windows!
+            prepared_windows: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+            for blk_txt, ans_span in rehearsal_blocks:
+                b_ids = list(tok.encode(blk_txt))[:1024]
+                if len(b_ids) < 4:
+                    continue
+                ans_tok_set = set(int(t) for t in tok.encode(" " + ans_span)) if ans_span else set()
+                starts = list(range(0, max(1, len(b_ids) - L_win + 1), stride_win))
+                if starts[-1] + L_win < len(b_ids):
+                    starts.append(max(0, len(b_ids) - L_win))
+                for st_i in starts[:10]:
+                    w_arr = np.asarray(b_ids[st_i : st_i + L_win], dtype=np.int64)
+                    if w_arr.shape[0] < 4:
+                        continue
+                    h_pre, ffn_act, b2_last = self._forward_last_layer_states_unlocked(w_arr)
+                    S_w = int(w_arr.shape[0] - 1)
+                    tgts = w_arr[1:]
+                    w_mask = np.ones((S_w,), dtype=np.float32)
+                    # If this is a synthetic Q&A retrieval block (`ans_span` present), focus gradient strictly on the answer tokens after `\n`!
+                    nl_split_idx = 0
+                    if ans_span:
+                        dec_prefix = ""
+                        for ti_k in range(w_arr.shape[0] - 1):
+                            dec_prefix += tok.decode([int(w_arr[ti_k])])
+                            if "\n" in dec_prefix:
+                                nl_split_idx = ti_k
+                                break
+                    for pos_i in range(S_w):
+                        tid_i = int(tgts[pos_i])
+                        p_str = tok.decode([tid_i]).strip().lower()
+                        if ans_span and pos_i < nl_split_idx:
+                            w_mask[pos_i] = 0.02
+                        elif not p_str or p_str in framing_pieces or all(not ch.isalnum() for ch in p_str):
+                            w_mask[pos_i] = 0.06
+                        elif p_str in stop_pieces:
+                            w_mask[pos_i] = 0.30
+                        elif ans_tok_set and tid_i in ans_tok_set:
+                            w_mask[pos_i] = 1.65
+                        else:
+                            w_mask[pos_i] = 1.0
+                    prepared_windows.append((h_pre[:S_w], ffn_act[:S_w], b2_last, tgts, w_mask))
+
+            if prepared_windows:
+                windows_distilled = len(prepared_windows)
+                n_rehearsal = 14 if is_explicit_sleep else 6
+                lr_wo = np.float32(3.6e-3 if is_explicit_sleep else 1.6e-3)
+                lr_w2 = np.float32(5.2e-3 if is_explicit_sleep else 2.2e-3)
+                max_ball = 0.65
+                relax = np.float32(0.9995)
+                last_d_wo = np.zeros_like(self._anchor_wo)
+                last_d_w2 = np.zeros_like(self._anchor_w2)
+                total_step_energy = 0.0
+
                 for r_step in range(n_rehearsal):
                     cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
                     cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
-                    logits_seq = (nf_seq @ cur_wo.T).astype(np.float64)
-                    mx = np.max(logits_seq, axis=-1, keepdims=True)
-                    ex = np.exp(logits_seq - mx)
-                    probs_seq = ex / np.sum(ex, axis=-1, keepdims=True)
-                    tgt_p = np.clip(probs_seq[row_idx, targets], 1e-12, 1.0)
-                    step_nll = float(-np.mean(np.log(tgt_p)))
+                    acc_d_wo = np.zeros_like(cur_wo)
+                    acc_d_w2 = np.zeros_like(cur_w2)
+                    weighted_nll_sum = 0.0
+                    weight_tot = 0.0
+
+                    for h_pre_w, ffn_w, b2_w, tgts_w, w_mask in prepared_windows:
+                        S_w = int(tgts_w.shape[0])
+                        row_idx = np.arange(S_w)
+                        # Live recomputation of post-FFN LayerNormed state so `W2` and `Wo` co-adapt across steps!
+                        resid_cur = h_pre_w + (ffn_w @ cur_w2.T) + b2_w
+                        nf_seq = _layernorm_np(resid_cur).astype(np.float32)
+                        logits_seq = (nf_seq @ cur_wo.T).astype(np.float64)
+                        mx = np.max(logits_seq, axis=-1, keepdims=True)
+                        ex = np.exp(logits_seq - mx)
+                        probs_seq = ex / np.sum(ex, axis=-1, keepdims=True)
+                        tgt_p = np.clip(probs_seq[row_idx, tgts_w], 1e-12, 1.0)
+                        tok_nll = -np.log(tgt_p)
+                        w_sum = float(np.sum(w_mask)) + 1e-6
+                        weighted_nll_sum += float(np.dot(tok_nll, w_mask))
+                        weight_tot += w_sum
+
+                        grad_logits = (-probs_seq).astype(np.float32)
+                        grad_logits[row_idx, tgts_w] += np.float32(1.0)
+                        # Normalize smoothly by `sqrt(w_sum)` so per-token distillation strength never vanishes on longer contexts!
+                        norm_div = np.float32(max(2.5, math.sqrt(w_sum)))
+                        grad_weighted = grad_logits * (w_mask[:, None] / norm_div)
+
+                        acc_d_wo += lr_wo * (grad_weighted.T @ nf_seq)
+                        d_h_seq = grad_weighted @ cur_wo
+                        dh_norms = np.linalg.norm(d_h_seq, axis=-1, keepdims=True)
+                        scale_dh = np.where(dh_norms > 1.0, 1.0 / np.maximum(dh_norms, 1e-6), 1.0).astype(np.float32)
+                        acc_d_w2 += lr_w2 * ((d_h_seq * scale_dh).T @ ffn_w)
+
+                    win_scale = np.float32(1.0 / max(1.0, math.sqrt(float(len(prepared_windows)))))
+                    d_wo = acc_d_wo * win_scale
+                    d_w2 = acc_d_w2 * win_scale
+                    mean_nll = weighted_nll_sum / max(1e-6, weight_tot)
                     if r_step == 0:
-                        sleep_nll_start = round(step_nll, 4)
-                    sleep_nll_end = round(step_nll, 4)
+                        sleep_nll_start = round(mean_nll, 4)
+                    sleep_nll_end = round(mean_nll, 4)
 
-                    grad_logits = (-probs_seq).astype(np.float32)
-                    grad_logits[row_idx, targets] += np.float32(1.0)
-                    grad_logits *= np.float32(1.0 / max(1, S))
-
-                    d_wo = eff_lr * (grad_logits.T @ nf_seq)
-                    relax = np.float32(0.998 if is_define_recall else 0.992)
                     delta_wo = relax * (cur_wo - self._anchor_wo) + d_wo
                     wo_n = float(np.linalg.norm(delta_wo))
                     if wo_n > max_ball:
                         delta_wo = delta_wo * np.float32(max_ball / wo_n)
                     self.pg.params["out0.Wo"] = self._anchor_wo + delta_wo
 
-                    if self._w2_key in self.pg.params and ffn_seq.shape[0] == S:
-                        d_h_seq = grad_logits @ cur_wo
-                        dh_norms = np.linalg.norm(d_h_seq, axis=-1, keepdims=True)
-                        scale_dh = np.where(dh_norms > 1.0, 1.0 / np.maximum(dh_norms, 1e-6), 1.0).astype(np.float32)
-                        d_w2 = eff_lr * ((d_h_seq * scale_dh).T @ ffn_seq)
-                        delta_w2 = relax * (cur_w2 - self._anchor_w2) + d_w2
-                        w2_n = float(np.linalg.norm(delta_w2))
-                        if w2_n > max_ball:
-                            delta_w2 = delta_w2 * np.float32(max_ball / w2_n)
-                        self.pg.params[self._w2_key] = self._anchor_w2 + delta_w2
-                        self._last_step_dw = d_w2[:24, :32].copy()
+                    delta_w2 = relax * (cur_w2 - self._anchor_w2) + d_w2
+                    w2_n = float(np.linalg.norm(delta_w2))
+                    if w2_n > max_ball:
+                        delta_w2 = delta_w2 * np.float32(max_ball / w2_n)
+                    self.pg.params[self._w2_key] = self._anchor_w2 + delta_w2
 
+                    last_d_wo = d_wo
+                    last_d_w2 = d_w2
+                    total_step_energy += float(np.dot(d_wo.ravel(), d_wo.ravel())) + float(np.dot(d_w2.ravel(), d_w2.ravel()))
+
+                # Evaluate post-step final NLL so `sleep_nll_end` reflects the final consolidated weights!
+                cur_wo_f = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+                cur_w2_f = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
+                fin_nll_sum = 0.0
+                fin_w_tot = 0.0
+                for h_pre_w, ffn_w, b2_w, tgts_w, w_mask in prepared_windows:
+                    S_w = int(tgts_w.shape[0])
+                    resid_f = h_pre_w + (ffn_w @ cur_w2_f.T) + b2_w
+                    nf_f = _layernorm_np(resid_f).astype(np.float32)
+                    lg_f = (nf_f @ cur_wo_f.T).astype(np.float64)
+                    mx_f = np.max(lg_f, axis=-1, keepdims=True)
+                    ex_f = np.exp(lg_f - mx_f)
+                    pr_f = ex_f / np.sum(ex_f, axis=-1, keepdims=True)
+                    tp_f = np.clip(pr_f[np.arange(S_w), tgts_w], 1e-12, 1.0)
+                    fin_nll_sum += float(np.dot(-np.log(tp_f), w_mask))
+                    fin_w_tot += float(np.sum(w_mask)) + 1e-6
+                sleep_nll_end = round(fin_nll_sum / max(1e-6, fin_w_tot), 4)
+
+                self._last_step_dw = last_d_w2[:24, :32].copy()
+                self._capture_probe_unlocked(clean_ev[-min(len(clean_ev), 480) :])
                 self._update_count += 1
-                self._last_action_text = f"sleep_consolidate({reason}:{len(ev_ids)}tok)"
-                nll_gain = max(0.5, float((sleep_nll_start or 0.0) - (sleep_nll_end or 0.0)) * 25.0 + 1.5)
-                self._record_rl_ledger_step_unlocked(nll_gain, 1.0 + min(0.20, nll_gain * 0.015), f"🌙 Sleep ({len(ev_ids)} tok)")
+                self._last_action_text = f"sleep_consolidate({reason}:{len(raw_ev_ids)}tok)"
+                nll_gain = max(0.5, float((sleep_nll_start or 0.0) - (sleep_nll_end or 0.0)) * 8.0 + 1.5)
+                self._record_rl_ledger_step_unlocked(nll_gain, 1.0 + min(0.20, nll_gain * 0.015), f"🌙 Sleep ({len(raw_ev_ids)} tok)")
                 if getattr(self, "_impact_tracking_enabled", False):
-                    step_e = float(np.dot(d_wo.ravel(), d_wo.ravel()))
-                    if self._w2_key in self.pg.params and ffn_seq.shape[0] == S:
-                        step_e += float(np.dot(d_w2.ravel(), d_w2.ravel()))
-                    self._running_path_energy = float(getattr(self, "_running_path_energy", 0.0)) + step_e
-                    self._running_path_length = float(getattr(self, "_running_path_length", 0.0)) + math.sqrt(max(0.0, step_e))
-                prev_act = self._last_mech.get("activation_matrix", [])
-                prev_attn = self._last_mech.get("attention_head_matrix", [])
-                prev_relu = self._last_mech.get("relu_active_pct", [])
-                new_logits = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32) @ nf_seq[-1]
-                self._rebuild_mech_snapshot_unlocked(prev_act, prev_attn, prev_relu, new_logits, len(ev_ids))
+                    self._running_path_energy = float(getattr(self, "_running_path_energy", 0.0)) + total_step_energy
+                    self._running_path_length = float(getattr(self, "_running_path_length", 0.0)) + math.sqrt(max(0.0, total_step_energy))
+
+        # Sync any live shared KV decoders immediately so updated `Wo` & `W2[-1]` take effect on the very next token!
+        shared_decs = getattr(self, "_shared_kv_decoders", None)
+        if isinstance(shared_decs, dict):
+            for slot_list in shared_decs.values():
+                slots = slot_list if isinstance(slot_list, list) else [slot_list]
+                if slots:
+                    slots[0].sync_readout_weights(self.pg.params)
+                    for sl in slots[1:]:
+                        sl.Wo_out = slots[0].Wo_out
+                        sl.W2 = slots[0].W2
 
         exported = self._export_online_diloco_delta_unlocked()
         saved_disk = self._save_sleep_tensors_to_disk_unlocked()
@@ -661,8 +891,9 @@ class BigBabyTalkKinderaEngine:
             "triggered": True,
             "reason": reason,
             "auto_sleep_count": self._auto_sleep_count,
-            "evicted_tokens": len(ev_ids),
+            "evicted_tokens": len(raw_ev_ids),
             "evicted_chars": len(clean_ev),
+            "windows_distilled": windows_distilled,
             "sleep_nll_start": sleep_nll_start,
             "sleep_nll_end": sleep_nll_end,
             "saved_disk": saved_disk,
@@ -744,18 +975,22 @@ class BigBabyTalkKinderaEngine:
             auto_info = None
             did_flush_kv = False
             if sleep:
-                if evicted_text.strip():
-                    auto_info = self._consolidate_evicted_text_unlocked(evicted_text, reason=reason)
+                eff_evicted = evicted_text.strip()
+                if not eff_evicted:
+                    # Fallback: if caller did not pass explicit text, distill the active KV context snapshot before sleeping!
+                    hist = list(getattr(self, "_context_history", []) or [])
+                    for h_ent in reversed(hist):
+                        act_w = str(h_ent.get("active_window_text") or "").strip()
+                        out_w = str(h_ent.get("output_text") or "").strip()
+                        if act_w and not str(h_ent.get("kind") or "").startswith(("kv_context_flush", "sleep_context_flush")):
+                            eff_evicted = f'{act_w}{out_w}"' if act_w.endswith('"') else f"{act_w}\n{out_w}"
+                            break
+                if eff_evicted:
+                    auto_info = self._consolidate_evicted_text_unlocked(eff_evicted, reason=reason)
                     exported = (auto_info or {}).get("exported_diloco")
                     saved_disk = (auto_info or {}).get("saved_disk")
                 else:
                     exported = self._export_online_diloco_delta_unlocked()
-                    if "out0.Wo" in self.pg.params:
-                        cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
-                        self.pg.params["out0.Wo"] = self._anchor_wo + 0.95 * (cur_wo - self._anchor_wo)
-                    if self._w2_key in self.pg.params:
-                        cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
-                        self.pg.params[self._w2_key] = self._anchor_w2 + 0.95 * (cur_w2 - self._anchor_w2)
                     saved_disk = self._save_sleep_tensors_to_disk_unlocked()
                 if flush_kv:
                     did_flush_kv = True
@@ -1758,7 +1993,7 @@ class BigBabyTalkKinderaEngine:
 
             delta_wo = delta_wo + d_wo
             delta_w2 = delta_w2 + d_w2
-            max_ball = 0.12 if is_silence_foul else 0.055
+            max_ball = 0.65
             wo_n = float(np.linalg.norm(delta_wo))
             if wo_n > max_ball:
                 delta_wo = delta_wo * (max_ball / wo_n)
@@ -2585,7 +2820,7 @@ class BigBabyTalkKinderaEngine:
 
                     d_wo = eff_lr * (grad_logits.T @ nf_seq)
                     delta_wo = np.float32(0.9995) * (cur_wo - self._anchor_wo) + d_wo
-                    max_ball = 0.048
+                    max_ball = 0.65
                     wo_n = float(np.linalg.norm(delta_wo))
                     if wo_n > max_ball:
                         delta_wo = delta_wo * np.float32(max_ball / wo_n)
@@ -2923,7 +3158,8 @@ class BigBabyTalkKinderaEngine:
             arr_sc = np.asarray(scores, dtype=np.float64)
             # Apply anti-repeat penalty to options recently picked across turns so she doesn't lock onto 1 static move!
             recent_opts = list(getattr(self, "_recent_scored_picks", []) or [])
-            eff_opt_temp = float(getattr(self, "_temperature_override", None) or temperature)
+            ov_opt = getattr(self, "_temperature_override", None)
+            eff_opt_temp = float(temperature if ov_opt is None else ov_opt)
             adj_sc = arr_sc.copy()
             if eff_opt_temp > 1e-4 and len(clean_opts) > 1:
                 for idx_o, opt_txt in enumerate(clean_opts):
@@ -3108,11 +3344,19 @@ class BigBabyTalkKinderaEngine:
                 prem_stop_arr = np.asarray(ps_list, dtype=np.int64)
                 self._cached_premature_stop_arr = prem_stop_arr
 
-            eff_temp = float(temperature) if (is_echo_or_extract or temperature <= 1e-4 or override_t is None) else float(override_t)
+            eff_temp = (
+                0.0
+                if (is_echo_or_extract or temperature <= 1e-4)
+                else float(temperature if override_t is None else override_t)
+            )
             temps = (
-                [max(0.32, eff_temp * 0.78), eff_temp, min(1.25, eff_temp * 1.22)]
-                if (is_open_chat or prior_asst_texts or eff_temp >= 0.45)
-                else [0.0 if is_echo_or_extract else eff_temp]
+                [0.0]
+                if eff_temp <= 1e-4
+                else (
+                    [max(0.32, eff_temp * 0.78), eff_temp, min(1.25, eff_temp * 1.22)]
+                    if (is_open_chat or prior_asst_texts or eff_temp >= 0.45)
+                    else [eff_temp]
+                )
             )
             step_budget = min(cap_new, 42) if is_open_chat else cap_new
 
@@ -3407,9 +3651,10 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                         engine._corpus_include_code = bool(body.get("include_code"))
                     if "temperature" in body:
                         t_in = body.get("temperature")
-                        engine._temperature_override = None if t_in is None else float(np.clip(float(t_in), 0.05, 1.50))
+                        engine._temperature_override = None if t_in is None else float(np.clip(float(t_in), 0.0, 1.50))
                     cur_inc = bool(getattr(engine, "_corpus_include_code", False))
-                    cur_temp = float(getattr(engine, "_temperature_override", None) or 0.72)
+                    ov_cur = getattr(engine, "_temperature_override", None)
+                    cur_temp = 0.72 if ov_cur is None else float(ov_cur)
                 self._send_json(200, {"ok": True, "include_code": cur_inc, "temperature": round(cur_temp, 2)})
                 return
 
