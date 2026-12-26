@@ -841,7 +841,7 @@ class BigBabyTalkKinderaEngine:
                 n_rehearsal = 14 if is_explicit_sleep else 6
                 lr_wo = np.float32(3.6e-3 if is_explicit_sleep else 1.6e-3)
                 lr_w2 = np.float32(5.2e-3 if is_explicit_sleep else 2.2e-3)
-                max_ball = 0.65
+                max_ball = 0.18
                 relax = np.float32(0.9995)
                 last_d_wo = np.zeros_like(self._anchor_wo)
                 last_d_w2 = np.zeros_like(self._anchor_w2)
@@ -2073,14 +2073,24 @@ class BigBabyTalkKinderaEngine:
                 self._cached_base_sq_norm_excl_plastic = None
                 self._cached_anchor_total_norm = None
                 self._last_reward = 1.0
-                self._last_action_text = "reset to Round-24 anchor"
+                self._last_action_text = "reset to clean checkpoint anchor"
                 self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
+                try:
+                    snap_npz, snap_meta = self._sleep_snapshot_paths_unlocked()
+                    snap_npz.unlink(missing_ok=True)
+                    snap_meta.unlink(missing_ok=True)
+                except Exception:
+                    pass
                 self._export_online_diloco_delta_unlocked()
                 self._last_diloco_export_ts = time.time()
                 self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
                 return dict(self._last_mech)
 
-            if self._last_nf is None or self._last_ffn_act is None:
+            # Never stamp headless `⚡ Zip` game rewards onto a stale open-chat `_last_nf` residual vector!
+            if action_text.strip().startswith("⚡ Zip "):
+                zip_ctx = f'"{action_text.strip()}" said Sam.\n"'
+                self._capture_probe_unlocked(zip_ctx)
+            elif self._last_nf is None or self._last_ffn_act is None:
                 self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
 
             nf = self._last_nf
@@ -2213,7 +2223,7 @@ class BigBabyTalkKinderaEngine:
 
             delta_wo = delta_wo + d_wo
             delta_w2 = delta_w2 + d_w2
-            max_ball = 0.65
+            max_ball = 0.18
             wo_n = float(np.linalg.norm(delta_wo))
             if wo_n > max_ball:
                 delta_wo = delta_wo * (max_ball / wo_n)
@@ -3676,36 +3686,28 @@ class BigBabyTalkKinderaEngine:
                         break
                     continue
 
-                train_ids = full_ids[-48:]
+                train_ids = full_ids[-32:]
                 now_probe = time.perf_counter()
                 need_deep_probe = (
                     self._last_nf is None
-                    or (now_probe - float(getattr(self, "_last_corpus_probe_perf", 0.0))) >= 2.50
+                    or (now_probe - float(getattr(self, "_last_corpus_probe_perf", 0.0))) >= 1.20
                 )
 
                 cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
                 cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
 
+                # ALWAYS run the genuine NL-layer causal transformer forward pass (never a 0-layer Em -> Wo bigram shortcut,
+                # which previously turned its own shortcut NLL green while misaligning out0.Wo from Layer-(NL-1) residuals!).
+                w_arr = np.asarray(train_ids, dtype=np.int64)
+                h_pre_seq, ffn_act_seq, b2_last = self._forward_last_layer_states_unlocked(w_arr)
+                S_seq = max(1, int(w_arr.shape[0]) - 1)
+                resid_seq = h_pre_seq[:S_seq] + (ffn_act_seq[:S_seq] @ cur_w2.T) + b2_last
+                nf_seq = _layernorm_np(resid_seq).astype(np.float32)
+                ffn_seq = np.asarray(ffn_act_seq[:S_seq], dtype=np.float32)
+                targets = w_arr[1 : 1 + S_seq]
                 if need_deep_probe:
-                    probe_ids = train_ids[-28:]
-                    _ = self._capture_probe_unlocked(tok.decode(probe_ids))
+                    _ = self._capture_probe_unlocked(tok.decode(train_ids[-24:]))
                     self._last_corpus_probe_perf = time.perf_counter()
-                    bufs = self._live_act_buffers
-                    tail_t = min(len(probe_ids), MAX_ACT_SEQ_TOKENS)
-                    resid_seq = np.asarray(bufs[f"act{nl - 1}.resid"][: max(2, tail_t - 1)], dtype=np.float32)
-                    ffn_seq = np.asarray(bufs[f"act{nl - 1}.ffn"][: max(2, tail_t - 1)], dtype=np.float32)
-                    nf_seq = _layernorm_np(resid_seq).astype(np.float32)
-                    targets = np.asarray(probe_ids[-max(2, tail_t - 1) :], dtype=np.int64)
-                else:
-                    # Fast multi-token readout stream (~4ms/passage) anchored by latest 24-layer residual context
-                    arr_ids = np.asarray(train_ids, dtype=np.int64)
-                    T_f = int(arr_ids.shape[0])
-                    h_emb = Em_mat[arr_ids[:-1]] + P_mat[: T_f - 1]
-                    if self._last_nf is not None:
-                        h_emb = np.float32(0.65) * _layernorm_np(h_emb).astype(np.float32) + np.float32(0.35) * self._last_nf[None, :]
-                    nf_seq = _layernorm_np(h_emb).astype(np.float32)
-                    ffn_seq = None
-                    targets = arr_ids[1:]
 
                 S = int(targets.shape[0])
                 if S >= 2:
@@ -3730,7 +3732,7 @@ class BigBabyTalkKinderaEngine:
 
                     d_wo = eff_lr * (grad_logits.T @ nf_seq)
                     delta_wo = np.float32(0.9995) * (cur_wo - self._anchor_wo) + d_wo
-                    max_ball = 0.65
+                    max_ball = 0.18
                     wo_n = float(np.linalg.norm(delta_wo))
                     if wo_n > max_ball:
                         delta_wo = delta_wo * np.float32(max_ball / wo_n)
@@ -3744,8 +3746,8 @@ class BigBabyTalkKinderaEngine:
                         d_w2 = eff_lr * ((d_h_seq * scale_dh).T @ ffn_seq)
                         delta_w2 = np.float32(0.9995) * (cur_w2 - self._anchor_w2) + d_w2
                         w2_n = float(np.linalg.norm(delta_w2))
-                        if w2_n > max_ball:
-                            delta_w2 = delta_w2 * np.float32(max_ball / w2_n)
+                        if w2_n > 0.22:
+                            delta_w2 = delta_w2 * np.float32(0.22 / w2_n)
                         new_w2 = self._anchor_w2 + delta_w2
                         self.pg.params[self._w2_key] = new_w2
                         self._last_step_dw = d_w2[:24, :32].copy()
