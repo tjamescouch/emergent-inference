@@ -1001,7 +1001,108 @@ class BpeSelKVCacheDecoder:
         self.max_seq = max(int(max_seq), self.P.shape[0])
         self.k_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=dtype) for _ in range(self.nl)]
         self.v_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=dtype) for _ in range(self.nl)]
+        self._cached_ids = np.empty((0,), dtype=np.int64)
         self.pos = 0
+
+    def clone_kv_slot_sharing_weights(self) -> "BpeSelKVCacheDecoder":
+        """Create a second KV-cache slot (e.g. Sam vs Lily prefix) sharing all 3.77 GB weight matrices zero-copy!"""
+        other = object.__new__(BpeSelKVCacheDecoder)
+        other.dtype = self.dtype
+        other.nl = self.nl
+        other.Em = self.Em
+        other.P = self.P
+        other.Wo_out = self.Wo_out
+        other.vocab_size = self.vocab_size
+        other.dm = self.dm
+        other.nh = self.nh
+        other.dk = self.dk
+        other.hd = self.hd
+        other.inv_sqrt_dk = self.inv_sqrt_dk
+        other.Wq_2d = self.Wq_2d
+        other.Wk_2d = self.Wk_2d
+        other.Wv_2d = self.Wv_2d
+        other.Wo_2d = self.Wo_2d
+        other.W1 = self.W1
+        other.b1 = self.b1
+        other.W2 = self.W2
+        other.b2 = self.b2
+        other.max_seq = self.max_seq
+        other.k_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=self.dtype) for _ in range(self.nl)]
+        other.v_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=self.dtype) for _ in range(self.nl)]
+        other._cached_ids = np.empty((0,), dtype=np.int64)
+        other.pos = 0
+        return other
+
+    def prefix_match_len(self, token_ids: Sequence[int] | np.ndarray) -> int:
+        ids = np.asarray(token_ids, dtype=np.int64).ravel()
+        prev = self._cached_ids
+        max_common = min(int(prev.shape[0]), max(0, int(ids.shape[0]) - 1))
+        if max_common <= 0:
+            return 0
+        diff = np.flatnonzero(prev[:max_common] != ids[:max_common])
+        return int(diff[0]) if diff.size > 0 else max_common
+
+    def clear_prefix_cache(self) -> None:
+        self._cached_ids = np.empty((0,), dtype=np.int64)
+        self.pos = 0
+        for b in range(self.nl):
+            self.k_cache[b].fill(0)
+            self.v_cache[b].fill(0)
+
+    def sync_readout_weights(self, params: Dict[str, np.ndarray]) -> None:
+        """Fast <1ms update of plastic readout & top-FFN matrices without copying 3.77 GB of frozen lower layers."""
+        dt = self.dtype
+        self.Wo_out = np.ascontiguousarray(params["out0.Wo"], dtype=dt)
+        last_w2_key = f"ffn{self.nl - 1}.W2"
+        if last_w2_key in params:
+            self.W2[self.nl - 1] = np.ascontiguousarray(params[last_w2_key], dtype=dt)
+
+    def prefill_cached(self, token_ids: Sequence[int] | np.ndarray) -> np.ndarray:
+        """Incremental KV-cache prefill: reuses `k_cache[:, :P, :]` & `v_cache[:, :P, :]` on matching prefix `0..P-1`."""
+        ids = np.asarray(token_ids, dtype=np.int64).ravel()
+        T = int(ids.shape[0])
+        if T == 0 or T > self.P.shape[0]:
+            raise ValueError(f"prefill length {T} outside [1, {self.P.shape[0]}]")
+        prev = self._cached_ids
+        P = 0
+        max_common = min(int(prev.shape[0]), T - 1)
+        if max_common > 0:
+            diff = np.flatnonzero(prev[:max_common] != ids[:max_common])
+            P = int(diff[0]) if diff.size > 0 else max_common
+        if P <= 0:
+            out = self.prefill(ids)
+            self._cached_ids = ids.copy()
+            return out
+
+        M = T - P
+        dt = self.dtype
+        h = self.Em[ids[P:T]] + self.P[P:T]
+        future_m = np.triu(np.ones((M, T), dtype=bool), P + 1)[None, :, :]
+        for b in range(self.nl):
+            n1 = _layernorm_np(h)
+            q = (n1 @ self.Wq_2d[b].T).reshape(M, self.nh, self.dk).transpose(1, 0, 2)
+            k_new = (n1 @ self.Wk_2d[b].T).reshape(M, self.nh, self.dk).transpose(1, 0, 2)
+            v_new = (n1 @ self.Wv_2d[b].T).reshape(M, self.nh, self.dk).transpose(1, 0, 2)
+            self.k_cache[b][:, P:T, :] = k_new
+            self.v_cache[b][:, P:T, :] = v_new
+
+            K_all = self.k_cache[b][:, :T, :]
+            V_all = self.v_cache[b][:, :T, :]
+            scores = ((q @ K_all.transpose(0, 2, 1)) - dt(1e9) * future_m) * self.inv_sqrt_dk
+            mx = np.max(scores, axis=-1, keepdims=True)
+            ex = np.exp(scores - mx)
+            probs = ex / np.sum(ex, axis=-1, keepdims=True)
+            att = (probs @ V_all).transpose(1, 0, 2).reshape(M, self.hd)
+            h = h + att @ self.Wo_2d[b].T
+
+            n2 = _layernorm_np(h)
+            act = np.maximum(n2 @ self.W1[b].T + self.b1[b], dt(0.0))
+            h = h + act @ self.W2[b].T + self.b2[b]
+
+        self._cached_ids = ids.copy()
+        self.pos = T
+        nf = _layernorm_np(h[-1])
+        return self.Wo_out @ nf
 
     def prefill(self, token_ids: Sequence[int] | np.ndarray) -> np.ndarray:
         ids = np.asarray(token_ids, dtype=np.int64).ravel()

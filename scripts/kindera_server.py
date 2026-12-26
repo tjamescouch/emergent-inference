@@ -122,9 +122,14 @@ def _format_kindera_messages_with_eviction(
             content = str(raw_content or "").strip()
 
         if role == "system":
-            if content.startswith("[Earlier:") and len(content) <= 220:
-                note = _normalize_chat_utterance(content.strip("[]"))
-                turns.append((note, "said", "Okay, I remember."))
+            if content:
+                if content.startswith("[Earlier:") and len(content) <= 240:
+                    note = _normalize_chat_utterance(content.strip("[]"))
+                    turns.append((note, "said", "Okay, I remember."))
+                else:
+                    sys_note = _normalize_chat_utterance(content[:600])
+                    if sys_note:
+                        turns.append((sys_note, "said", "Okay, I understand."))
             continue
 
         if role == "user":
@@ -576,21 +581,77 @@ class BigBabyTalkKinderaEngine:
         self._last_auto_sleep_info = info
         return info
 
+    def _clear_kv_and_activation_caches_unlocked(self, *, kind: str, message: str) -> None:
+        """Zero in-memory KV/activation buffers, recent-turn bigram cache, and context window snapshot."""
+        if hasattr(self, "_recent_assistant_replies") and isinstance(self._recent_assistant_replies, list):
+            self._recent_assistant_replies.clear()
+        self._last_gen_ids = []
+        self._last_nf = None
+        self._last_ffn_act = None
+        self._prev_live_act_tensors = {}
+        shared_decs = getattr(self, "_shared_kv_decoders", None)
+        if isinstance(shared_decs, dict):
+            for slot_list in shared_decs.values():
+                slots = slot_list if isinstance(slot_list, list) else [slot_list]
+                for dec_inst in slots:
+                    try:
+                        dec_inst.clear_prefix_cache()
+                    except Exception:
+                        pass
+        bufs = getattr(self, "_live_act_buffers", None)
+        if isinstance(bufs, dict):
+            for arr in bufs.values():
+                if isinstance(arr, np.ndarray):
+                    arr.fill(0.0)
+        self._record_context_snapshot_unlocked(
+            kind=kind,
+            model=self._canonical_model_id_unlocked(),
+            context_limit=int(self.pg.spec.L),
+            tight_kv=0,
+            raw_prompt="",
+            ctx_ids=[],
+            out_ids=[],
+            messages=[{"role": "system", "content": message}],
+            output_text="",
+            temperature=0.0,
+            top_p=1.0,
+            max_new_tokens=0,
+            scored_options=None,
+            untrimmed_count=0,
+        )
+
+    def flush_kv_window(self, reason: str = "manual_flush_kv") -> Dict[str, Any]:
+        """Explicitly flush the active short-term KV context & activation caches without forcing sleep or altering weights."""
+        with self._lock:
+            self._clear_kv_and_activation_caches_unlocked(
+                kind=f"kv_context_flush:{reason}",
+                message=f"🧹 KV Cache & Window Flushed ({reason}) — short-term working prompt & KV activation caches cleared to 0 active tokens.",
+            )
+            return {
+                "ok": True,
+                "context_flushed": True,
+                "kv_cache_cleared": True,
+                "reason": reason,
+                "update_count": int(self._update_count),
+            }
+
     def force_sleep_consolidate(
         self,
         sleep: bool = True,
         *,
         evicted_text: str = "",
         reason: str = "manual_force_sleep",
+        flush_kv: bool = False,
     ) -> Dict[str, Any]:
-        """Enter or exit forced sleep mode; on sleep entry (or pre-eviction auto-sleep), consolidate & save tensors to disk."""
+        """Enter or exit forced sleep mode; consolidate working context into weights & disk WITHOUT flushing KV unless `flush_kv=True`."""
         with self._lock:
-            is_auto = reason != "manual_force_sleep" or bool(evicted_text)
+            is_auto = reason != "manual_force_sleep"
             if not is_auto:
                 self._sleeping = bool(sleep)
             exported = None
             saved_disk = None
             auto_info = None
+            did_flush_kv = False
             if sleep:
                 if evicted_text.strip():
                     auto_info = self._consolidate_evicted_text_unlocked(evicted_text, reason=reason)
@@ -605,33 +666,17 @@ class BigBabyTalkKinderaEngine:
                         cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
                         self.pg.params[self._w2_key] = self._anchor_w2 + 0.95 * (cur_w2 - self._anchor_w2)
                     saved_disk = self._save_sleep_tensors_to_disk_unlocked()
-                # Flush active short-term KV context snapshot on sleep entry so post-sleep recall starts from clean 0-token KV state!
-                self._record_context_snapshot_unlocked(
-                    kind=f"sleep_context_flush:{reason}",
-                    model=self._canonical_model_id_unlocked(),
-                    context_limit=int(self.pg.spec.L),
-                    tight_kv=0,
-                    raw_prompt="",
-                    ctx_ids=[],
-                    out_ids=[],
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": f"🌙 Sleep Consolidation Complete ({reason}) — pre-sleep working context consolidated into weights & flushed to 0 active KV tokens.",
-                        }
-                    ],
-                    output_text="",
-                    temperature=0.0,
-                    top_p=1.0,
-                    max_new_tokens=0,
-                    scored_options=None,
-                    untrimmed_count=0,
-                )
+                if flush_kv:
+                    did_flush_kv = True
+                    self._clear_kv_and_activation_caches_unlocked(
+                        kind=f"sleep_context_flush:{reason}",
+                        message=f"🌙 Sleep Consolidation + KV Cache Clear ({reason}) — consolidated into weights & cleared KV/activation caches to 0 active tokens.",
+                    )
                 gc.collect()
             return {
                 "ok": True,
                 "sleeping": bool(getattr(self, "_sleeping", False)),
-                "context_flushed": bool(sleep),
+                "context_flushed": did_flush_kv,
                 "auto_sleep_on_context_slide": bool(getattr(self, "_auto_sleep_enabled", True)),
                 "auto_sleep_count": int(getattr(self, "_auto_sleep_count", 0)),
                 "auto_consolidation": auto_info,
@@ -1317,33 +1362,42 @@ class BigBabyTalkKinderaEngine:
             probs = np.exp(lg64 - np.max(lg64))
             probs = (probs / np.sum(probs)).astype(np.float32)
 
-            raw_act_ids = (
-                self.pg.tokenizer.encode(" " + action_text.strip())[:10]
-                if action_text.strip()
-                else self._last_gen_ids[:10]
-            )
-            if not raw_act_ids:
-                raw_act_ids = [int(np.argmax(probs))]
+            is_silence_foul = action_text.strip() == "__SILENCE__" or (not action_text.strip() and not self._last_gen_ids and (reward <= -18.0 or (factor is not None and float(factor) <= 0.40)))
+            if is_silence_foul:
+                silence_toks: List[int] = []
+                for s_str in ('"', '"\n', '\n', '""'):
+                    silence_toks.extend(int(t) for t in self.pg.tokenizer.encode(s_str))
+                raw_act_ids = list(dict.fromkeys(silence_toks))[:8] or [int(np.argmax(probs))]
+            else:
+                raw_act_ids = (
+                    self.pg.tokenizer.encode(" " + action_text.strip())[:10]
+                    if action_text.strip()
+                    else self._last_gen_ids[:10]
+                )
+                if not raw_act_ids:
+                    raw_act_ids = [int(np.argmax(probs))]
 
-            # Exact reciprocal multiplicative factor `f` (1.25 win, 0.80 miss -> 1.25 * 0.80 = 1.000; 0.74 cross-turn repeat; 0.68 harsh wrong-POS / 3+ repeat!)
+            # Multiplicative factor `f`: 1.25 win, 0.80 normal miss, and harsher foul/silence damping (0.52 foul, 0.42 severe foul, 0.35 silence foul!)
             if factor is not None and float(factor) > 0:
-                mult_f = float(np.clip(float(factor), 0.50, 2.00))
-            elif reward <= -14.0:
-                mult_f = 0.68
+                mult_f = float(np.clip(float(factor), 0.25, 2.00))
+            elif reward <= -24.0 or is_silence_foul:
+                mult_f = 0.35
+            elif reward <= -20.0:
+                mult_f = 0.42
             elif reward <= -11.5:
-                mult_f = 0.74
+                mult_f = 0.52
             else:
                 # Map legacy signed delta (+10 / -10) onto exact reciprocal factor exp(±ln(1.25)) = 1.25 / 0.80
                 mult_f = float(np.exp(np.clip(reward / 10.0, -1.75, 1.0) * np.log(1.25)))
 
-            log_gain = float(np.log(mult_f))  # +0.2231 for ×1.25, -0.2231 for ×0.80
-            eff_lr = float(np.clip(lr, 1e-6, 4.2e-4))
+            log_gain = float(np.log(mult_f))
+            eff_lr = float(np.clip(lr, 1e-6, 4.8e-4))
 
-            # Multiplicative Synaptic Scaling (Reward-Weighted / Exponentiated Policy Update):
-            # - Wins (mult_f > 1.0): multiply up active winning token pathways by `mult_f` (`log_gain > 0`).
-            # - Misses (mult_f < 1.0): multiplicatively dampen (`× mult_f`) ONLY non-stopword error rows toward
-            #   their anchor (zero raw negative gradient subtraction on English grammar!), while multiplying UP
-            #   the Referee's ground-truth `target_text` pathway by the reciprocal gain `1 / mult_f`!
+            # Multiplicative Synaptic Scaling + Active Foul/Silence Inhibition:
+            # - Wins (mult_f > 1.0): multiply up active winning token pathways by `mult_f`.
+            # - Normal misses (0.65 < mult_f < 1.0): dampen plastic error rows (`× mult_f`) while exciting `target_text`.
+            # - Fouls & Silence (mult_f <= 0.60): actively inhibit offending non-stopword foul / premature-silence stop rows
+            #   even at the base checkpoint anchor (leaving English grammar stopwords untouched!), plus boost `target_text`!
             grad_logits = np.zeros_like(probs)
             delta_wo = 0.998 * (cur_wo - self._anchor_wo)
             delta_w2 = 0.998 * (cur_w2 - self._anchor_w2)
@@ -1364,19 +1418,32 @@ class BigBabyTalkKinderaEngine:
                             s_set.add(int(sid))
                     stop_ids = s_set
                     self._stop_token_ids = stop_ids
-                content_bad = [int(t) % delta_wo.shape[0] for t in raw_act_ids if int(t) not in stop_ids]
-                # Pure multiplicative damping (`× mult_f`, e.g. ×0.80) on wrong-choice plastic rows!
+                content_bad = (
+                    [int(t) % delta_wo.shape[0] for t in raw_act_ids]
+                    if is_silence_foul
+                    else [int(t) % delta_wo.shape[0] for t in raw_act_ids if int(t) not in stop_ids]
+                )
                 for tid in set(content_bad):
                     delta_wo[tid] *= np.float32(mult_f)
 
-                if target_text.strip():
-                    tgt_ids = list(self.pg.tokenizer.encode(" " + target_text.strip()))[:12]
+                # Active foul & silence inhibition against offending non-stopword rows (works even when `delta_wo[tid] == 0`!)
+                if mult_f <= 0.60 and content_bad:
+                    uniq_bad = list(dict.fromkeys(content_bad))
+                    inhib_scale = min(4.5, float((1.0 / max(0.25, mult_f)) - 1.0) * 1.65)
+                    for tid in uniq_bad:
+                        grad_logits[tid] -= (inhib_scale / float(len(uniq_bad)))
+                        grad_logits += (probs * (inhib_scale / float(len(uniq_bad))))
+
+                eff_target = target_text.strip() or ("I would love to play and answer clearly!" if is_silence_foul else "")
+                if eff_target:
+                    tgt_ids = list(self.pg.tokenizer.encode(" " + eff_target))[:12]
                     if tgt_ids:
-                        recip_gain = float((1.0 / max(0.5, mult_f)) - 1.0) * 4.0  # 1/0.80 = 1.25 -> +1.0 excitatory target gain
+                        recip_gain = min(5.0, float((1.0 / max(0.30, mult_f)) - 1.0) * 3.2)
+                        tgt_grad = np.zeros_like(probs)
                         for tid in tgt_ids:
-                            grad_logits[int(tid) % grad_logits.shape[0]] += 1.0
-                            grad_logits -= probs
-                        grad_logits *= (recip_gain / float(len(tgt_ids)))
+                            tgt_grad[int(tid) % tgt_grad.shape[0]] += 1.0
+                            tgt_grad -= probs
+                        grad_logits += tgt_grad * (recip_gain / float(len(tgt_ids)))
 
             d_wo = eff_lr * np.outer(grad_logits, nf)
             d_h = cur_wo.T @ grad_logits
@@ -2253,16 +2320,18 @@ class BigBabyTalkKinderaEngine:
             st["passages_trained"] = int(st["passages_trained"]) + passages_in_slice
             st["tokens_trained"] = int(st["tokens_trained"]) + tokens_in_slice
 
+            full_last_ids = list(tok.encode(last_passage))[:L_max] if last_passage else []
             self._record_context_snapshot_unlocked(
                 kind=f"corpus_train:{ckey}",
                 model=self._canonical_model_id_unlocked(),
                 context_limit=L_max,
-                tight_kv=len(tok.encode(last_passage[-600:])) if last_passage else 0,
-                raw_prompt=last_passage[:1200],
-                ctx_ids=tok.encode(last_passage[:600])[:96] if last_passage else [],
+                tight_kv=L_max,
+                raw_prompt=last_passage,
+                ctx_ids=full_last_ids,
                 out_ids=[],
                 messages=[{"role": "system", "content": f"Timed Corpus Study ({last_source})"}],
                 output_text=f"NLL {last_nll:.4f} nats/tok (PPL {math.exp(min(10.0, max(0.0, last_nll))):.2f})",
+                untrimmed_count=len(tok.encode(last_passage)) if last_passage else 0,
             )
 
             saved_disk = None
@@ -2412,6 +2481,42 @@ class BigBabyTalkKinderaEngine:
                 "history": list(reversed(hist)),
             }
 
+    def _get_shared_kv_decoder_unlocked(
+        self,
+        params: Dict[str, np.ndarray],
+        L: int,
+        canonical_model: str,
+        token_ids: Optional[Sequence[int]] = None,
+    ) -> BpeSelKVCacheDecoder:
+        """Return the best-matching KV-cache slot from a 3-slot zero-copy weight pool (Sam + Twin + Lily never evict each other!)."""
+        decs = getattr(self, "_shared_kv_decoders", None)
+        if not isinstance(decs, dict):
+            decs = {}
+            self._shared_kv_decoders = decs
+        ckpt_sig = (
+            int(getattr(self, "_loaded_hub_round", 0)),
+            float(getattr(self, "_override_mtime", 0.0)),
+            len(getattr(self, "_edit_anchors", None) or {}),
+        )
+        prev_sig = getattr(self, "_shared_kv_ckpt_sig", None)
+        if prev_sig != ckpt_sig:
+            decs.clear()
+            self._shared_kv_ckpt_sig = ckpt_sig
+        slots = decs.get(canonical_model)
+        if not isinstance(slots, list) or not slots or slots[0].max_seq < L:
+            root_dec = BpeSelKVCacheDecoder(params, max_seq=L, dtype=np.float32)
+            slots = [root_dec, root_dec.clone_kv_slot_sharing_weights(), root_dec.clone_kv_slot_sharing_weights()]
+            decs[canonical_model] = slots
+        else:
+            slots[0].sync_readout_weights(params)
+            for sl in slots[1:]:
+                sl.Wo_out = slots[0].Wo_out
+                sl.W2 = slots[0].W2
+        if token_ids is not None:
+            best_slot = max(slots, key=lambda sl: (sl.prefix_match_len(token_ids), -int(sl._cached_ids.shape[0])))
+            return best_slot
+        return slots[0]
+
     def score_options(
         self,
         prompt_text: str,
@@ -2444,11 +2549,11 @@ class BigBabyTalkKinderaEngine:
                 self._consolidate_evicted_text_unlocked(ev_slice, reason="score_options_window_slide")
             p_trim = p_ids[-max_p_keep:] or [0]
 
-            dec = BpeSelKVCacheDecoder(params, max_seq=L_use, dtype=np.float32)
-            root_logits = np.asarray(dec.prefill(p_trim), dtype=np.float64)
+            dec = self._get_shared_kv_decoder_unlocked(params, L, canonical_model, p_trim)
+            root_logits = np.asarray(dec.prefill_cached(p_trim), dtype=np.float64)
             root_pos = int(dec.pos)
-            root_k = [kc[:root_pos].copy() for kc in dec.k_cache]
-            root_v = [vc[:root_pos].copy() for vc in dec.v_cache]
+            root_k = [kc[:, :root_pos, :].copy() for kc in dec.k_cache]
+            root_v = [vc[:, :root_pos, :].copy() for vc in dec.v_cache]
 
             def _log_softmax(row: np.ndarray) -> np.ndarray:
                 m = float(np.max(row))
@@ -2474,18 +2579,23 @@ class BigBabyTalkKinderaEngine:
                         p_len = root_pos + len(parent_pref)
                         dec.pos = p_len
                         for li in range(dec.nl):
-                            dec.k_cache[li][:p_len] = pk[li]
-                            dec.v_cache[li][:p_len] = pv[li]
+                            dec.k_cache[li][:, :p_len, :] = pk[li]
+                            dec.v_cache[li][:, :p_len, :] = pv[li]
                         nxt_lg = np.asarray(dec.step_token(int(pref[-1])), dtype=np.float64)
                         new_len = int(dec.pos)
                         trie_cache[pref] = (
                             _log_softmax(nxt_lg),
-                            [kc[:new_len].copy() for kc in dec.k_cache],
-                            [vc[:new_len].copy() for vc in dec.v_cache],
+                            [kc[:, :new_len, :].copy() for kc in dec.k_cache],
+                            [vc[:, :new_len, :].copy() for vc in dec.v_cache],
                         )
                     lp_vec, _, _ = trie_cache[pref]
                     ll += float(lp_vec[c_ids[depth_idx]])
                 scores.append(ll / float(len(c_ids)))
+            # Restore prompt prefix K/V after trie scratch mutations
+            for li in range(dec.nl):
+                dec.k_cache[li][:, :root_pos, :] = root_k[li]
+                dec.v_cache[li][:, :root_pos, :] = root_v[li]
+            dec._cached_ids = np.asarray(p_trim, dtype=np.int64).copy()
 
             arr_sc = np.asarray(scores, dtype=np.float64)
             # Apply anti-repeat penalty to options recently picked across turns so she doesn't lock onto 1 static move!
@@ -2570,6 +2680,7 @@ class BigBabyTalkKinderaEngine:
             )
             tok = self.pg.tokenizer
             all_prompt_ids = tok.encode(prompt_str)
+            evicted_msg_tok_n = len(tok.encode(evicted_msg_text)) if evicted_msg_text else 0
             max_ctx_keep = L - cap_new - 2
             extra_evicted = ""
             if len(all_prompt_ids) > max_ctx_keep:
@@ -2577,16 +2688,15 @@ class BigBabyTalkKinderaEngine:
             combined_evicted = f"{evicted_msg_text}\n{extra_evicted}".strip()
             if getattr(self, "_auto_sleep_enabled", True) and combined_evicted:
                 self._consolidate_evicted_text_unlocked(combined_evicted, reason="chat_kv_window_slide")
-            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")):
-                # Probe ONLY the active live turn (not static few-shot prefix turns!) so act0..act23 move 100% on every turn!
+            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")) and self._last_nf is None:
                 last_turn_probe = prompt_str.strip().split("\n")[-2:]
                 self._capture_probe_unlocked("\n".join(last_turn_probe) or prompt_str)
             ctx_ids = all_prompt_ids[-max_ctx_keep:]
             prompt_tokens = len(ctx_ids)
             tight_seq = min(L, max(64, prompt_tokens + cap_new + 4))
 
-            dec = BpeSelKVCacheDecoder(params, max_seq=tight_seq, dtype=np.float32)
-            prefill_logits = dec.prefill(ctx_ids)
+            dec = self._get_shared_kv_decoder_unlocked(params, L, canonical_model, ctx_ids)
+            prefill_logits = dec.prefill_cached(ctx_ids)
             prefill_pos = int(dec.pos)
             rng = np.random.default_rng()
 
@@ -2789,6 +2899,18 @@ class BigBabyTalkKinderaEngine:
                 self._capture_probe_unlocked(live_turn_full)
                 self._last_probe_ts = time.time()
 
+            # Record ONLY the active messages that actually fit inside the 2,048-token KV window (excluding already-evicted older turns!)
+            kept_msgs_tail: List[Dict[str, Any]] = []
+            acc_m_tok = 0
+            for m_rev in reversed(list(messages or [])):
+                m_txt = str(m_rev.get("content", "") or "")
+                m_t = len(tok.encode(m_txt)) + 6
+                if kept_msgs_tail and (acc_m_tok + m_t > L):
+                    break
+                kept_msgs_tail.append(m_rev)
+                acc_m_tok += m_t
+            kept_msgs_tail.reverse()
+
             self._last_gen_ids = best_gen_ids
             self._record_context_snapshot_unlocked(
                 kind="chat_completions",
@@ -2798,13 +2920,13 @@ class BigBabyTalkKinderaEngine:
                 raw_prompt=prompt_str,
                 ctx_ids=ctx_ids,
                 out_ids=best_gen_ids,
-                messages=messages,
+                messages=kept_msgs_tail,
                 output_text=out_text_joined,
                 temperature=temperature,
                 top_p=top_p,
                 max_new_tokens=cap_new,
                 scored_options=None,
-                untrimmed_count=len(all_prompt_ids),
+                untrimmed_count=len(all_prompt_ids) + evicted_msg_tok_n,
             )
             return canonical_model, prompt_tokens, best_pieces
 
@@ -2941,11 +3063,19 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 self._send_json(200, {"ok": True, "include_code": cur_inc, "temperature": round(cur_temp, 2)})
                 return
 
+            if self.path.startswith("/v1/context/flush"):
+                out = engine.flush_kv_window(
+                    reason=str(body.get("reason", "manual_flush_kv") or "manual_flush_kv"),
+                )
+                self._send_json(200, out)
+                return
+
             if self.path.startswith("/v1/sleep"):
                 out = engine.force_sleep_consolidate(
                     sleep=bool(body.get("sleep", True)),
                     evicted_text=str(body.get("evicted_text", "") or ""),
                     reason=str(body.get("reason", "manual_force_sleep") or "manual_force_sleep"),
+                    flush_kv=bool(body.get("flush_kv", False)),
                 )
                 self._send_json(200, out)
                 return
