@@ -1004,6 +1004,44 @@ class BpeSelKVCacheDecoder:
         self._cached_ids = np.empty((0,), dtype=np.int64)
         self.pos = 0
 
+    def clone_kv_slot_sharing_weights(self) -> "BpeSelKVCacheDecoder":
+        """Create a second KV-cache slot (e.g. Sam vs Lily prefix) sharing all 3.77 GB weight matrices zero-copy!"""
+        other = object.__new__(BpeSelKVCacheDecoder)
+        other.dtype = self.dtype
+        other.nl = self.nl
+        other.Em = self.Em
+        other.P = self.P
+        other.Wo_out = self.Wo_out
+        other.vocab_size = self.vocab_size
+        other.dm = self.dm
+        other.nh = self.nh
+        other.dk = self.dk
+        other.hd = self.hd
+        other.inv_sqrt_dk = self.inv_sqrt_dk
+        other.Wq_2d = self.Wq_2d
+        other.Wk_2d = self.Wk_2d
+        other.Wv_2d = self.Wv_2d
+        other.Wo_2d = self.Wo_2d
+        other.W1 = self.W1
+        other.b1 = self.b1
+        other.W2 = self.W2
+        other.b2 = self.b2
+        other.max_seq = self.max_seq
+        other.k_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=self.dtype) for _ in range(self.nl)]
+        other.v_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=self.dtype) for _ in range(self.nl)]
+        other._cached_ids = np.empty((0,), dtype=np.int64)
+        other.pos = 0
+        return other
+
+    def prefix_match_len(self, token_ids: Sequence[int] | np.ndarray) -> int:
+        ids = np.asarray(token_ids, dtype=np.int64).ravel()
+        prev = self._cached_ids
+        max_common = min(int(prev.shape[0]), max(0, int(ids.shape[0]) - 1))
+        if max_common <= 0:
+            return 0
+        diff = np.flatnonzero(prev[:max_common] != ids[:max_common])
+        return int(diff[0]) if diff.size > 0 else max_common
+
     def clear_prefix_cache(self) -> None:
         self._cached_ids = np.empty((0,), dtype=np.int64)
         self.pos = 0

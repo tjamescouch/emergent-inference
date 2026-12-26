@@ -591,11 +591,13 @@ class BigBabyTalkKinderaEngine:
         self._prev_live_act_tensors = {}
         shared_decs = getattr(self, "_shared_kv_decoders", None)
         if isinstance(shared_decs, dict):
-            for dec_inst in shared_decs.values():
-                try:
-                    dec_inst.clear_prefix_cache()
-                except Exception:
-                    pass
+            for slot_list in shared_decs.values():
+                slots = slot_list if isinstance(slot_list, list) else [slot_list]
+                for dec_inst in slots:
+                    try:
+                        dec_inst.clear_prefix_cache()
+                    except Exception:
+                        pass
         bufs = getattr(self, "_live_act_buffers", None)
         if isinstance(bufs, dict):
             for arr in bufs.values():
@@ -2484,8 +2486,9 @@ class BigBabyTalkKinderaEngine:
         params: Dict[str, np.ndarray],
         L: int,
         canonical_model: str,
+        token_ids: Optional[Sequence[int]] = None,
     ) -> BpeSelKVCacheDecoder:
-        """Return a persistent KV-cache decoder per model (zero 3.77 GB weight copy per turn + incremental prefix KV reuse!)."""
+        """Return the best-matching KV-cache slot from a 3-slot zero-copy weight pool (Sam + Twin + Lily never evict each other!)."""
         decs = getattr(self, "_shared_kv_decoders", None)
         if not isinstance(decs, dict):
             decs = {}
@@ -2499,13 +2502,20 @@ class BigBabyTalkKinderaEngine:
         if prev_sig != ckpt_sig:
             decs.clear()
             self._shared_kv_ckpt_sig = ckpt_sig
-        dec = decs.get(canonical_model)
-        if dec is None or dec.max_seq < L:
-            dec = BpeSelKVCacheDecoder(params, max_seq=L, dtype=np.float32)
-            decs[canonical_model] = dec
+        slots = decs.get(canonical_model)
+        if not isinstance(slots, list) or not slots or slots[0].max_seq < L:
+            root_dec = BpeSelKVCacheDecoder(params, max_seq=L, dtype=np.float32)
+            slots = [root_dec, root_dec.clone_kv_slot_sharing_weights(), root_dec.clone_kv_slot_sharing_weights()]
+            decs[canonical_model] = slots
         else:
-            dec.sync_readout_weights(params)
-        return dec
+            slots[0].sync_readout_weights(params)
+            for sl in slots[1:]:
+                sl.Wo_out = slots[0].Wo_out
+                sl.W2 = slots[0].W2
+        if token_ids is not None:
+            best_slot = max(slots, key=lambda sl: (sl.prefix_match_len(token_ids), -int(sl._cached_ids.shape[0])))
+            return best_slot
+        return slots[0]
 
     def score_options(
         self,
@@ -2539,7 +2549,7 @@ class BigBabyTalkKinderaEngine:
                 self._consolidate_evicted_text_unlocked(ev_slice, reason="score_options_window_slide")
             p_trim = p_ids[-max_p_keep:] or [0]
 
-            dec = self._get_shared_kv_decoder_unlocked(params, L, canonical_model)
+            dec = self._get_shared_kv_decoder_unlocked(params, L, canonical_model, p_trim)
             root_logits = np.asarray(dec.prefill_cached(p_trim), dtype=np.float64)
             root_pos = int(dec.pos)
             root_k = [kc[:, :root_pos, :].copy() for kc in dec.k_cache]
@@ -2678,15 +2688,14 @@ class BigBabyTalkKinderaEngine:
             combined_evicted = f"{evicted_msg_text}\n{extra_evicted}".strip()
             if getattr(self, "_auto_sleep_enabled", True) and combined_evicted:
                 self._consolidate_evicted_text_unlocked(combined_evicted, reason="chat_kv_window_slide")
-            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")):
-                # Probe ONLY the active live turn (not static few-shot prefix turns!) so act0..act23 move 100% on every turn!
+            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")) and self._last_nf is None:
                 last_turn_probe = prompt_str.strip().split("\n")[-2:]
                 self._capture_probe_unlocked("\n".join(last_turn_probe) or prompt_str)
             ctx_ids = all_prompt_ids[-max_ctx_keep:]
             prompt_tokens = len(ctx_ids)
             tight_seq = min(L, max(64, prompt_tokens + cap_new + 4))
 
-            dec = self._get_shared_kv_decoder_unlocked(params, L, canonical_model)
+            dec = self._get_shared_kv_decoder_unlocked(params, L, canonical_model, ctx_ids)
             prefill_logits = dec.prefill_cached(ctx_ids)
             prefill_pos = int(dec.pos)
             rng = np.random.default_rng()
