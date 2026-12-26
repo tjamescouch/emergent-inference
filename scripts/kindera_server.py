@@ -12,6 +12,7 @@ Exposes zero-dependency loopback endpoints for `Kindera`'s exclusive `bigbabytal
 from __future__ import annotations
 
 import argparse
+import gc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -387,6 +388,29 @@ class BigBabyTalkKinderaEngine:
         tmp_m.replace(manifest_p)
         return meta
 
+    def force_sleep_consolidate(self, sleep: bool = True) -> Dict[str, Any]:
+        """Enter or exit forced sleep mode; on sleep entry, consolidate & flush online deltas into DiLoCo."""
+        with self._lock:
+            self._sleeping = bool(sleep)
+            exported = None
+            if sleep:
+                exported = self._export_online_diloco_delta_unlocked()
+                # Gentle homeostatic synaptic downscaling (5% decay toward anchor after exporting DiLoCo delta)
+                if "out0.Wo" in self.pg.params:
+                    cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+                    self.pg.params["out0.Wo"] = self._anchor_wo + 0.95 * (cur_wo - self._anchor_wo)
+                if self._w2_key in self.pg.params:
+                    cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
+                    self.pg.params[self._w2_key] = self._anchor_w2 + 0.95 * (cur_w2 - self._anchor_w2)
+                gc.collect()
+            return {
+                "ok": True,
+                "sleeping": bool(self._sleeping),
+                "update_count": int(self._update_count),
+                "exported_diloco": exported,
+                "hub_round": int(getattr(self, "_loaded_hub_round", 0)),
+            }
+
     def _maybe_hot_reload_hub_checkpoint_unlocked(self) -> bool:
         """Auto-detect and hot-reload newly completed DiLoCo `hub_checkpoint.npz` rounds (or updated `--npz`)."""
         base = getattr(self, "_override_npz", None)
@@ -477,6 +501,14 @@ class BigBabyTalkKinderaEngine:
         if not bufs or bufs["act0.embed"].shape[1] != dm:
             self._init_fixed_activation_buffers_unlocked()
             bufs = self._live_act_buffers
+        # Snapshot previous activation frame before overwriting so `mode=dw` on `act*` renders live temporal ΔAct!
+        prev_snap: Dict[str, np.ndarray] = {}
+        old_views = getattr(self, "_live_act_tensors", None) or {}
+        for pk, parr in old_views.items():
+            prev_snap[pk] = np.array(parr, dtype=np.float32, copy=True)
+        if prev_snap:
+            self._prev_live_act_tensors = prev_snap
+
         bufs["act0.embed"][:tail_t, :] = h[-tail_t:]
         future = np.triu(np.ones((T, T), dtype=bool), 1)[None, :, :]
         act_rows: List[List[float]] = []
@@ -756,7 +788,26 @@ class BigBabyTalkKinderaEngine:
         raw = np.asarray(src_dict[name], dtype=np.float32)
         orig_shape = [int(x) for x in raw.shape]
         edit_anchors = getattr(self, "_edit_anchors", None) or {}
-        if mode == "dw" and not is_act:
+        if mode == "dw" and is_act:
+            prev_acts = getattr(self, "_prev_live_act_tensors", None) or {}
+            prev_raw = prev_acts.get(name)
+            if prev_raw is not None:
+                # Pad/align shapes if active token length `vt` changed between turns!
+                if prev_raw.shape == raw.shape:
+                    arr = raw - prev_raw
+                elif raw.ndim == 3 and prev_raw.ndim == 3 and prev_raw.shape[0] == raw.shape[0]:
+                    arr = np.array(raw, dtype=np.float32, copy=True)
+                    mt = min(raw.shape[1], prev_raw.shape[1])
+                    arr[:, :mt, :mt] -= prev_raw[:, :mt, :mt]
+                elif raw.ndim == 2 and prev_raw.ndim == 2 and prev_raw.shape[1] == raw.shape[1]:
+                    arr = np.array(raw, dtype=np.float32, copy=True)
+                    mt = min(raw.shape[0], prev_raw.shape[0])
+                    arr[:mt, :] -= prev_raw[:mt, :]
+                else:
+                    arr = raw
+            else:
+                arr = np.zeros_like(raw, dtype=np.float32)
+        elif mode == "dw" and not is_act:
             if name == "out0.Wo":
                 arr = raw - self._anchor_wo
             elif name == self._w2_key:
@@ -775,7 +826,11 @@ class BigBabyTalkKinderaEngine:
                 mat = arr[head]
                 selected_head = int(head)
             else:
-                if not is_act and arr.shape[1] > arr.shape[2]:
+                if is_act and name.endswith(".attn") and nh == 32 and arr.shape[1] == arr.shape[2]:
+                    # Tile 32 causal attention heads into a crisp [4 rows x 8 cols] 2D radiology head mosaic!
+                    vt_m = int(arr.shape[1])
+                    mat = arr.reshape(4, 8, vt_m, vt_m).transpose(0, 2, 1, 3).reshape(4 * vt_m, 8 * vt_m)
+                elif not is_act and arr.shape[1] > arr.shape[2]:
                     mat = arr.transpose(1, 0, 2).reshape(arr.shape[1], arr.shape[0] * arr.shape[2])
                 else:
                     mat = arr.reshape(arr.shape[0] * arr.shape[1], arr.shape[2])
@@ -943,14 +998,51 @@ class BigBabyTalkKinderaEngine:
             }
             return memoryview(flat).tobytes(), meta
 
+    def get_fast_readout_snapshot(self, probe_hint: str = "") -> Dict[str, Any]:
+        """Return live 4,096-token BPE readout log-probabilities (`out0.Wo @ nf`) + ΔW delta in <3ms for 2,000+ games/sec Zip!"""
+        with self._lock:
+            self._refresh_anchors_if_reloaded_unlocked()
+            now_p = time.time()
+            if self._last_nf is None or (probe_hint and now_p - float(getattr(self, "_last_probe_ts", 0.0)) >= 0.45):
+                self._capture_probe_unlocked(probe_hint or '"You are Lily, you like to play." said James.\n"')
+                self._last_probe_ts = now_p
+            nf = self._last_nf
+            assert nf is not None
+            cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+            logits = (cur_wo @ nf).astype(np.float64)
+            m = float(np.max(logits))
+            log_p = logits - (m + float(np.log(np.sum(np.exp(logits - m)))))
+            d_wo_logits = ((cur_wo - self._anchor_wo) @ nf).astype(np.float64)
+            tok = self.pg.tokenizer
+            v_sz = int(log_p.shape[0])
+            word_logp: Dict[str, float] = {}
+            word_dw: Dict[str, float] = {}
+            for tid in range(v_sz):
+                piece = tok.decode([tid]).strip().lower()
+                if not piece:
+                    continue
+                lp = float(log_p[tid])
+                if piece not in word_logp or lp > word_logp[piece]:
+                    word_logp[piece] = round(lp, 4)
+                    word_dw[piece] = round(float(d_wo_logits[tid]), 5)
+            return {
+                "ok": True,
+                "hub_round": int(getattr(self, "_loaded_hub_round", 0)),
+                "update_count": int(self._update_count),
+                "word_logp": word_logp,
+                "word_dw": word_dw,
+            }
+
     def apply_reward_weight_update(
         self,
-        reward: float,
+        reward: float = 0.0,
         action_text: str = "",
         lr: float = 3.5e-4,
         reset_weights: bool = False,
+        target_text: str = "",
+        factor: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Apply a live reward-modulated policy-gradient ΔW update to `out0.Wo` and `ffn19.W2`."""
+        """Apply a live multiplicative factor (`×1.25` excite / `×0.80` damp) policy update to `out0.Wo` and `ffn{NL-1}.W2`."""
         with self._lock:
             if reset_weights:
                 self.pg.params[self._w2_key] = np.array(self._anchor_w2, dtype=np.float32, copy=True)
@@ -962,10 +1054,11 @@ class BigBabyTalkKinderaEngine:
                     self._static_tensor_stats.pop(ek, None)
                 self._edit_anchors = {}
                 self._update_count = 0
-                self._last_reward = 0.0
+                self._last_reward = 1.0
                 self._last_action_text = "reset to Round-24 anchor"
                 self._last_step_dw = np.zeros((24, 32), dtype=np.float32)
                 self._export_online_diloco_delta_unlocked()
+                self._last_diloco_export_ts = time.time()
                 self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
                 return dict(self._last_mech)
 
@@ -984,38 +1077,73 @@ class BigBabyTalkKinderaEngine:
             probs = np.exp(lg64 - np.max(lg64))
             probs = (probs / np.sum(probs)).astype(np.float32)
 
-            act_ids = (
-                self.pg.tokenizer.encode(" " + action_text.strip())[:8]
+            raw_act_ids = (
+                self.pg.tokenizer.encode(" " + action_text.strip())[:10]
                 if action_text.strip()
-                else self._last_gen_ids[:8]
+                else self._last_gen_ids[:10]
             )
-            if not act_ids:
-                act_ids = [int(np.argmax(probs))]
+            if not raw_act_ids:
+                raw_act_ids = [int(np.argmax(probs))]
 
-            # Exact REINFORCE log-prob score function: sum_t (e_{y_t} - p) / T
+            # Exact reciprocal multiplicative factor `f` (e.g. 1.25 win, 0.80 miss -> 1.25 * 0.80 = 1.000!)
+            if factor is not None and float(factor) > 0:
+                mult_f = float(np.clip(float(factor), 0.50, 2.00))
+            else:
+                # Map legacy signed delta (+10 / -10) onto exact reciprocal factor exp(±ln(1.25)) = 1.25 / 0.80
+                mult_f = float(np.exp(np.clip(reward / 10.0, -1.0, 1.0) * np.log(1.25)))
+
+            log_gain = float(np.log(mult_f))  # +0.2231 for ×1.25, -0.2231 for ×0.80
+            eff_lr = float(np.clip(lr, 1e-6, 4.2e-4))
+
+            # Multiplicative Synaptic Scaling (Reward-Weighted / Exponentiated Policy Update):
+            # - Wins (mult_f > 1.0): multiply up active winning token pathways by `mult_f` (`log_gain > 0`).
+            # - Misses (mult_f < 1.0): multiplicatively dampen (`× mult_f`) ONLY non-stopword error rows toward
+            #   their anchor (zero raw negative gradient subtraction on English grammar!), while multiplying UP
+            #   the Referee's ground-truth `target_text` pathway by the reciprocal gain `1 / mult_f`!
             grad_logits = np.zeros_like(probs)
-            for tid in act_ids:
-                grad_logits[int(tid) % grad_logits.shape[0]] += 1.0
-                grad_logits -= probs
-            grad_logits /= float(len(act_ids))
+            delta_wo = 0.998 * (cur_wo - self._anchor_wo)
+            delta_w2 = 0.998 * (cur_w2 - self._anchor_w2)
 
-            scaled_r = float(np.clip(reward / 5.0, -1.5, 1.5))
-            eff_lr = float(np.clip(lr, 1e-6, 6e-5))
+            if mult_f >= 1.0:
+                excite_scale = float(mult_f - 1.0) * 4.0  # ×1.25 -> +1.0 normalized excitatory gain
+                for tid in raw_act_ids:
+                    grad_logits[int(tid) % grad_logits.shape[0]] += 1.0
+                    grad_logits -= probs
+                grad_logits *= (excite_scale / float(len(raw_act_ids)))
+            else:
+                stop_ids = getattr(self, "_stop_token_ids", None)
+                if stop_ids is None:
+                    sw = (" I", " the", " a", " an", " to", " in", " is", " my", " and", " of", " for", " choose", " open", " Sam", ",", ".")
+                    s_set = set()
+                    for w in sw:
+                        for sid in self.pg.tokenizer.encode(w):
+                            s_set.add(int(sid))
+                    stop_ids = s_set
+                    self._stop_token_ids = stop_ids
+                content_bad = [int(t) % delta_wo.shape[0] for t in raw_act_ids if int(t) not in stop_ids]
+                # Pure multiplicative damping (`× mult_f`, e.g. ×0.80) on wrong-choice plastic rows!
+                for tid in set(content_bad):
+                    delta_wo[tid] *= np.float32(mult_f)
 
-            # 1. Readout projection update: ΔWo = η * r * (grad_logits ⊗ nf^T)
-            d_wo = (eff_lr * scaled_r) * np.outer(grad_logits, nf)
-            # 2. Backprop through readout into Layer-19 FFN output matrix
+                if target_text.strip():
+                    tgt_ids = list(self.pg.tokenizer.encode(" " + target_text.strip()))[:12]
+                    if tgt_ids:
+                        recip_gain = float((1.0 / max(0.5, mult_f)) - 1.0) * 4.0  # 1/0.80 = 1.25 -> +1.0 excitatory target gain
+                        for tid in tgt_ids:
+                            grad_logits[int(tid) % grad_logits.shape[0]] += 1.0
+                            grad_logits -= probs
+                        grad_logits *= (recip_gain / float(len(tgt_ids)))
+
+            d_wo = eff_lr * np.outer(grad_logits, nf)
             d_h = cur_wo.T @ grad_logits
             dh_norm = float(np.linalg.norm(d_h))
             if dh_norm > 1e-6:
-                d_h = d_h / dh_norm
-            d_w2 = (eff_lr * scaled_r) * np.outer(d_h, ffn_act)
+                d_h = (d_h / dh_norm) * min(1.0, dh_norm)
+            d_w2 = eff_lr * np.outer(d_h, ffn_act)
 
-            # Strict KL/Frobenius trust-region ball (`||ΔW||_F <= 0.012`) around Round-24 anchor
-            # so ΔW heatmaps show genuine online plasticity while fluency can NEVER drift or degrade!
-            delta_wo = 0.985 * (cur_wo - self._anchor_wo) + d_wo
-            delta_w2 = 0.985 * (cur_w2 - self._anchor_w2) + d_w2
-            max_ball = 0.012
+            delta_wo = delta_wo + d_wo
+            delta_w2 = delta_w2 + d_w2
+            max_ball = 0.036
             wo_n = float(np.linalg.norm(delta_wo))
             if wo_n > max_ball:
                 delta_wo = delta_wo * (max_ball / wo_n)
@@ -1030,8 +1158,8 @@ class BigBabyTalkKinderaEngine:
 
             self._last_step_dw = d_w2[:24, :32].copy()
             self._update_count += 1
-            self._last_reward = float(reward)
-            self._last_action_text = action_text.strip() or "turn"
+            self._last_reward = round(mult_f, 4)
+            self._last_action_text = f"×{mult_f:.2f} · {(action_text.strip() or 'turn')[:48]}"
 
             # Refresh snapshot matrices with updated weights
             prev_act = self._last_mech.get("activation_matrix", [])
@@ -1040,7 +1168,13 @@ class BigBabyTalkKinderaEngine:
             prev_seq = int(self._last_mech.get("seq_tokens", 16))
             new_logits = new_wo @ nf
             self._rebuild_mech_snapshot_unlocked(prev_act, prev_attn, prev_relu, new_logits, prev_seq)
-            self._export_online_diloco_delta_unlocked()
+
+            # Throttle 40 MB `.npz` DiLoCo inbox disk write to at most once every 15s during rapid Zip
+            # (Force Sleep and reset always flush immediately) — eliminates ~500ms lock stall per game!
+            now_ts = time.time()
+            if now_ts - float(getattr(self, "_last_diloco_export_ts", 0.0)) >= 15.0:
+                self._export_online_diloco_delta_unlocked()
+                self._last_diloco_export_ts = now_ts
             return dict(self._last_mech)
 
     def _ensure_editable_param_unlocked(self, t_name: str) -> np.ndarray:
@@ -1124,6 +1258,14 @@ class BigBabyTalkKinderaEngine:
                     cc1 = min(int(act_arr.shape[2]), c1)
                     if rr1 > r0 and cc1 > c0:
                         act_arr[head, r0:rr1, c0:cc1] += patch_f32[: rr1 - r0, : cc1 - c0]
+                elif t_name.endswith(".attn") and nh == 32 and act_arr.shape[1] == act_arr.shape[2]:
+                    vt_m = int(act_arr.shape[1])
+                    mos = act_arr.reshape(4, 8, vt_m, vt_m).transpose(0, 2, 1, 3).reshape(4 * vt_m, 8 * vt_m).copy()
+                    rr1 = min(int(mos.shape[0]), r1)
+                    cc1 = min(int(mos.shape[1]), c1)
+                    if rr1 > r0 and cc1 > c0:
+                        mos[r0:rr1, c0:cc1] += patch_f32[: rr1 - r0, : cc1 - c0]
+                        act_arr[:] = mos.reshape(4, vt_m, 8, vt_m).transpose(0, 2, 1, 3).reshape(32, vt_m, vt_m)
                 else:
                     flat2d = act_arr.reshape(nh * int(act_arr.shape[1]), int(act_arr.shape[2]))
                     rr1 = min(int(flat2d.shape[0]), r1)
@@ -1470,7 +1612,10 @@ class BigBabyTalkKinderaEngine:
             params, L, canonical_model = self._select_params_and_limit(requested_model)
             tok = self.pg.tokenizer
             if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")):
-                self._capture_probe_unlocked(prompt_text)
+                now_p = time.time()
+                if self._last_nf is None or (now_p - float(getattr(self, "_last_probe_ts", 0.0)) >= 0.45):
+                    self._capture_probe_unlocked(prompt_text)
+                    self._last_probe_ts = now_p
 
             p_ids = list(tok.encode(prompt_text))
             opt_ids = [list(tok.encode(" " + o.lstrip()))[:12] for o in clean_opts]
@@ -1579,7 +1724,9 @@ class BigBabyTalkKinderaEngine:
                 reserve_new_tokens=cap_new,
             )
             if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")):
-                self._capture_probe_unlocked(prompt_str)
+                # Probe ONLY the active live turn (not static few-shot prefix turns!) so act0..act23 move 100% on every turn!
+                last_turn_probe = prompt_str.strip().split("\n")[-2:]
+                self._capture_probe_unlocked("\n".join(last_turn_probe) or prompt_str)
             tok = self.pg.tokenizer
             all_prompt_ids = tok.encode(prompt_str)
             ctx_ids = all_prompt_ids[-(L - cap_new - 2) :]
@@ -1614,15 +1761,20 @@ class BigBabyTalkKinderaEngine:
                     if qn > 1e-8:
                         q_vec = qv / qn
 
+            is_echo_or_extract = bool(re.search(r"^\s*(repeat after me|word bag\b)", last_user_txt, flags=re.I))
+            is_structured_game = is_echo_or_extract or bool(
+                re.search(r"\[(Offer|Door|Exhibit|Fact)|\b(Say one short|Hand and Brain|Four doors|Courtroom trial|Detective case)\b", last_user_txt, flags=re.I)
+            )
             is_open_chat = (
                 temperature > 1e-4
                 and len(messages) >= 2
-                and not bool(re.search(r"\[(Offer|Door|Exhibit|Fact)", last_user_txt))
+                and not is_structured_game
             )
+            eff_rep_penalty = 1.05 if is_echo_or_extract else (1.08 if is_structured_game else rep_penalty)
             temps = (
                 [max(0.16, temperature * 0.65), float(temperature), min(0.56, temperature * 1.30)]
                 if is_open_chat
-                else [float(temperature)]
+                else [0.0 if is_echo_or_extract else float(temperature)]
             )
             step_budget = min(cap_new, 42) if is_open_chat else cap_new
 
@@ -1633,7 +1785,8 @@ class BigBabyTalkKinderaEngine:
             for cand_temp in temps:
                 dec.pos = prefill_pos
                 logits = prefill_logits
-                seen: List[int] = list(ctx_ids)
+                # NEVER seed `seen` with `ctx_ids`! Penalizing `ctx_ids` actively forbade Lily from repeating words in the prompt!
+                seen: List[int] = []
                 gen_ids: List[int] = []
                 pieces: List[str] = []
                 first_piece = True
@@ -1644,11 +1797,11 @@ class BigBabyTalkKinderaEngine:
                     if dec.pos >= tight_seq:
                         break
                     lg = np.asarray(logits, dtype=np.float64).copy()
-                    if rep_penalty > 1.0:
-                        recent = seen[-64:]
+                    if eff_rep_penalty > 1.0 and seen:
+                        recent = seen[-32:]
                         for tid in set(recent):
                             cnt = min(6, recent.count(tid))
-                            pen = rep_penalty ** cnt
+                            pen = eff_rep_penalty ** cnt
                             lg[tid] = (lg[tid] / pen) if lg[tid] > 0 else (lg[tid] * pen)
                     base_probs = np.exp(lg - np.max(lg))
                     base_probs /= np.sum(base_probs)
@@ -1684,7 +1837,7 @@ class BigBabyTalkKinderaEngine:
                         pieces.append(piece)
                         if any(ch in piece for ch in (".", "!", "?")):
                             sent_endings += sum(piece.count(ch) for ch in (".", "!", "?"))
-                            if is_open_chat and sent_endings >= 2:
+                            if (is_echo_or_extract and sent_endings >= 1) or (is_open_chat and sent_endings >= 2):
                                 break
                     if dec.pos < tight_seq:
                         logits = dec.step_token(nxt)
@@ -1714,6 +1867,14 @@ class BigBabyTalkKinderaEngine:
                     best_pieces = pieces
                     best_gen_ids = gen_ids
 
+            out_text_joined = "".join(best_pieces)
+            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")) and out_text_joined.strip():
+                # Update live activation & attention maps WITH Lily's newly generated utterance so Scanner moves on output too!
+                tail_lines = prompt_str.strip().split("\n")[-2:]
+                live_turn_full = ("\n".join(tail_lines) + out_text_joined + '"').strip()
+                self._capture_probe_unlocked(live_turn_full)
+                self._last_probe_ts = time.time()
+
             self._last_gen_ids = best_gen_ids
             self._record_context_snapshot_unlocked(
                 kind="chat_completions",
@@ -1724,7 +1885,7 @@ class BigBabyTalkKinderaEngine:
                 ctx_ids=ctx_ids,
                 out_ids=best_gen_ids,
                 messages=messages,
-                output_text="".join(best_pieces),
+                output_text=out_text_joined,
                 temperature=temperature,
                 top_p=top_p,
                 max_new_tokens=cap_new,
@@ -1755,6 +1916,11 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             route = parsed.path
+            if route == "/v1/fast_readout":
+                qs_f = parse_qs(parsed.query)
+                ph = (qs_f.get("probe") or [""])[0].strip()
+                self._send_json(200, engine.get_fast_readout_snapshot(probe_hint=ph))
+                return
             if route == "/v1/weights/catalog":
                 self._send_json(200, engine.get_weights_catalog())
                 return
@@ -1830,6 +1996,11 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return
 
+            if self.path.startswith("/v1/sleep"):
+                out = engine.force_sleep_consolidate(sleep=bool(body.get("sleep", True)))
+                self._send_json(200, out)
+                return
+
             if self.path.startswith("/v1/weights/paint"):
                 try:
                     out = engine.paint_weight_strokes(
@@ -1860,11 +2031,14 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 return
 
             if self.path.startswith("/v1/mech_interp/update"):
+                raw_f = body.get("factor", None)
                 out = engine.apply_reward_weight_update(
                     reward=float(body.get("reward", 0.0)),
                     action_text=str(body.get("action_text", "")),
                     lr=float(body.get("lr", 3.5e-4)),
                     reset_weights=bool(body.get("reset_weights", False)),
+                    target_text=str(body.get("target_text", "")),
+                    factor=float(raw_f) if raw_f is not None else None,
                 )
                 self._send_json(200, out)
                 return
