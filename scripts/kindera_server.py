@@ -480,32 +480,83 @@ class BigBabyTalkKinderaEngine:
             pass
 
     def _consolidate_evicted_text_unlocked(self, evicted_text: str, reason: str = "context_slide") -> Optional[Dict[str, Any]]:
-        """Automatically consolidate context about to slide out of the window into synaptic weights, DiLoCo inbox, and disk!"""
+        """Automatically consolidate context about to slide out (or Define & Recall pre-sleep teachings) into synaptic weights, DiLoCo inbox, and disk!"""
         clean_ev = (evicted_text or "").strip()
         if not clean_ev:
             return None
         import hashlib
+        is_define_recall = "define_and_recall" in (reason or "")
         ev_sha = hashlib.sha256(clean_ev.encode("utf-8")).hexdigest()[:16]
-        if ev_sha == getattr(self, "_last_eviction_sha", ""):
+        if not is_define_recall and ev_sha == getattr(self, "_last_eviction_sha", ""):
             return self._last_auto_sleep_info
         self._last_eviction_sha = ev_sha
 
         tok = self.pg.tokenizer
         ev_ids = list(tok.encode(clean_ev))[:256]
-        if ev_ids and "out0.Wo" in self.pg.params:
-            # Capture semantic trace of sliding-out span via forward probe and consolidate gently into readout weights
-            self._capture_probe_unlocked(clean_ev[-520:])
-            nf = self._last_nf
-            if nf is not None:
-                wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
-                nf_norm = nf / max(1e-6, float(np.linalg.norm(nf)))
-                unique_ids = list(dict.fromkeys(tid for tid in ev_ids if 0 <= tid < wo.shape[0]))[:48]
-                if unique_ids:
-                    wo[unique_ids] += np.float32(1.8e-4) * nf_norm[None, :]
-                    # Gentle 2% homeostatic relaxation toward anchor to prevent drift accumulation
-                    self.pg.params["out0.Wo"] = self._anchor_wo + np.float32(0.98) * (wo - self._anchor_wo)
-                    self._update_count += 1
-                    self._last_action_text = f"auto_sleep({reason}:{len(ev_ids)}tok)"
+        sleep_nll_start: Optional[float] = None
+        sleep_nll_end: Optional[float] = None
+        if len(ev_ids) >= 4 and "out0.Wo" in self.pg.params:
+            # Run full 24-layer probe over the consolidating span so `act23.resid` & `act23.ffn` capture exact token transitions
+            probe_span = clean_ev[-520:]
+            probe_ids = np.asarray(tok.encode(probe_span)[-min(512, int(self.pg.spec.L) - 4) :], dtype=np.int64).ravel()
+            self._capture_probe_unlocked(probe_span)
+            bufs = getattr(self, "_live_act_buffers", None)
+            nl = int(self.pg.spec.NL)
+            tail_t = min(int(probe_ids.shape[0]), MAX_ACT_SEQ_TOKENS)
+            if bufs is not None and tail_t >= 3:
+                S = tail_t - 1
+                resid_seq = np.asarray(bufs[f"act{nl - 1}.resid"][:S], dtype=np.float32)
+                ffn_seq = np.asarray(bufs[f"act{nl - 1}.ffn"][:S], dtype=np.float32)
+                nf_seq = _layernorm_np(resid_seq).astype(np.float32)
+                targets = np.asarray(probe_ids[-S:], dtype=np.int64)
+                n_rehearsal = 5 if is_define_recall else 2
+                eff_lr = np.float32(4.2e-4 if is_define_recall else 2.2e-4)
+                max_ball = 0.055
+                row_idx = np.arange(S)
+                for r_step in range(n_rehearsal):
+                    cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+                    cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
+                    logits_seq = (nf_seq @ cur_wo.T).astype(np.float64)
+                    mx = np.max(logits_seq, axis=-1, keepdims=True)
+                    ex = np.exp(logits_seq - mx)
+                    probs_seq = ex / np.sum(ex, axis=-1, keepdims=True)
+                    tgt_p = np.clip(probs_seq[row_idx, targets], 1e-12, 1.0)
+                    step_nll = float(-np.mean(np.log(tgt_p)))
+                    if r_step == 0:
+                        sleep_nll_start = round(step_nll, 4)
+                    sleep_nll_end = round(step_nll, 4)
+
+                    grad_logits = (-probs_seq).astype(np.float32)
+                    grad_logits[row_idx, targets] += np.float32(1.0)
+                    grad_logits *= np.float32(1.0 / max(1, S))
+
+                    d_wo = eff_lr * (grad_logits.T @ nf_seq)
+                    relax = np.float32(0.998 if is_define_recall else 0.992)
+                    delta_wo = relax * (cur_wo - self._anchor_wo) + d_wo
+                    wo_n = float(np.linalg.norm(delta_wo))
+                    if wo_n > max_ball:
+                        delta_wo = delta_wo * np.float32(max_ball / wo_n)
+                    self.pg.params["out0.Wo"] = self._anchor_wo + delta_wo
+
+                    if self._w2_key in self.pg.params and ffn_seq.shape[0] == S:
+                        d_h_seq = grad_logits @ cur_wo
+                        dh_norms = np.linalg.norm(d_h_seq, axis=-1, keepdims=True)
+                        scale_dh = np.where(dh_norms > 1.0, 1.0 / np.maximum(dh_norms, 1e-6), 1.0).astype(np.float32)
+                        d_w2 = eff_lr * ((d_h_seq * scale_dh).T @ ffn_seq)
+                        delta_w2 = relax * (cur_w2 - self._anchor_w2) + d_w2
+                        w2_n = float(np.linalg.norm(delta_w2))
+                        if w2_n > max_ball:
+                            delta_w2 = delta_w2 * np.float32(max_ball / w2_n)
+                        self.pg.params[self._w2_key] = self._anchor_w2 + delta_w2
+                        self._last_step_dw = d_w2[:24, :32].copy()
+
+                self._update_count += 1
+                self._last_action_text = f"sleep_consolidate({reason}:{len(ev_ids)}tok)"
+                prev_act = self._last_mech.get("activation_matrix", [])
+                prev_attn = self._last_mech.get("attention_head_matrix", [])
+                prev_relu = self._last_mech.get("relu_active_pct", [])
+                new_logits = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32) @ nf_seq[-1]
+                self._rebuild_mech_snapshot_unlocked(prev_act, prev_attn, prev_relu, new_logits, len(ev_ids))
 
         exported = self._export_online_diloco_delta_unlocked()
         saved_disk = self._save_sleep_tensors_to_disk_unlocked()
@@ -516,6 +567,8 @@ class BigBabyTalkKinderaEngine:
             "auto_sleep_count": self._auto_sleep_count,
             "evicted_tokens": len(ev_ids),
             "evicted_chars": len(clean_ev),
+            "sleep_nll_start": sleep_nll_start,
+            "sleep_nll_end": sleep_nll_end,
             "saved_disk": saved_disk,
             "exported_diloco": exported,
             "timestamp_ms": int(time.time() * 1000),
@@ -552,10 +605,33 @@ class BigBabyTalkKinderaEngine:
                         cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
                         self.pg.params[self._w2_key] = self._anchor_w2 + 0.95 * (cur_w2 - self._anchor_w2)
                     saved_disk = self._save_sleep_tensors_to_disk_unlocked()
+                # Flush active short-term KV context snapshot on sleep entry so post-sleep recall starts from clean 0-token KV state!
+                self._record_context_snapshot_unlocked(
+                    kind=f"sleep_context_flush:{reason}",
+                    model=self._canonical_model_id_unlocked(),
+                    context_limit=int(self.pg.spec.L),
+                    tight_kv=0,
+                    raw_prompt="",
+                    ctx_ids=[],
+                    out_ids=[],
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": f"🌙 Sleep Consolidation Complete ({reason}) — pre-sleep working context consolidated into weights & flushed to 0 active KV tokens.",
+                        }
+                    ],
+                    output_text="",
+                    temperature=0.0,
+                    top_p=1.0,
+                    max_new_tokens=0,
+                    scored_options=None,
+                    untrimmed_count=0,
+                )
                 gc.collect()
             return {
                 "ok": True,
                 "sleeping": bool(getattr(self, "_sleeping", False)),
+                "context_flushed": bool(sleep),
                 "auto_sleep_on_context_slide": bool(getattr(self, "_auto_sleep_enabled", True)),
                 "auto_sleep_count": int(getattr(self, "_auto_sleep_count", 0)),
                 "auto_consolidation": auto_info,
@@ -1249,12 +1325,16 @@ class BigBabyTalkKinderaEngine:
             if not raw_act_ids:
                 raw_act_ids = [int(np.argmax(probs))]
 
-            # Exact reciprocal multiplicative factor `f` (e.g. 1.25 win, 0.80 miss -> 1.25 * 0.80 = 1.000!)
+            # Exact reciprocal multiplicative factor `f` (1.25 win, 0.80 miss -> 1.25 * 0.80 = 1.000; 0.74 cross-turn repeat; 0.68 harsh wrong-POS / 3+ repeat!)
             if factor is not None and float(factor) > 0:
                 mult_f = float(np.clip(float(factor), 0.50, 2.00))
+            elif reward <= -14.0:
+                mult_f = 0.68
+            elif reward <= -11.5:
+                mult_f = 0.74
             else:
                 # Map legacy signed delta (+10 / -10) onto exact reciprocal factor exp(±ln(1.25)) = 1.25 / 0.80
-                mult_f = float(np.exp(np.clip(reward / 10.0, -1.0, 1.0) * np.log(1.25)))
+                mult_f = float(np.exp(np.clip(reward / 10.0, -1.75, 1.0) * np.log(1.25)))
 
             log_gain = float(np.log(mult_f))  # +0.2231 for ×1.25, -0.2231 for ×0.80
             eff_lr = float(np.clip(lr, 1e-6, 4.2e-4))
@@ -1716,7 +1796,25 @@ class BigBabyTalkKinderaEngine:
                 "license": "CC-BY-SA-3.0 Simple English Factual Articles",
                 "available": (cache_sel / "simplewiki-latest-pages-articles.xml.bz2").is_file(),
             },
+            {
+                "key": "corpus_chess",
+                "title": "Chess Rules, Openings & Tactics Corpus",
+                "icon": "♟️",
+                "source": "Symbolic Legal Chess Solver (Piece Geometry, Tactical Forks/Pins, Center Control & Checkmates)",
+                "license": "100% Symbolic Zero-Distillation Legal Chess Curriculum",
+                "available": True,
+            },
+            {
+                "key": "corpus_sel_code",
+                "title": "SEL & Code Corpus (Optional · Selection Calculus)",
+                "icon": "💻",
+                "source": "bigbabytalk.procedural_subjects._render_sel_code_episode (Selection Calculus AST & width type-checker)",
+                "license": "100% Symbolic Zero-Distillation SEL Code Compiler Corpus (Excluded by Default)",
+                "available": True,
+                "optional_code_corpus": True,
+            },
         ]
+        include_code_default = bool(getattr(self, "_corpus_include_code", False))
         for item in catalog:
             st = stats_map.get(item["key"], {})
             item["seconds_trained"] = round(float(st.get("seconds_trained", 0.0)), 2)
@@ -1725,10 +1823,20 @@ class BigBabyTalkKinderaEngine:
             item["initial_nll"] = st.get("initial_nll", None)
             item["ema_nll"] = st.get("ema_nll", None)
             item["last_nll"] = st.get("last_nll", None)
-        return {"ok": True, "corpora": catalog}
+        return {"ok": True, "include_code": include_code_default, "corpora": catalog}
 
-    def _sample_corpus_passage_unlocked(self, corpus_key: str) -> Tuple[str, str]:
-        """Draw one clean training passage `(passage_text, source_badge)` from `corpus_key`."""
+    @staticmethod
+    def _looks_like_code_passage(text: str) -> bool:
+        if not text:
+            return False
+        if "```" in text or "Does this SEL code compile" in text or "SEL program compiles" in text:
+            return True
+        if re.search(r"`[^`]*>>[^`]*`|\b(?:def|function|class|SELECT|INSERT|#include|import\s+[a-zA-Z0-9_]+)\b", text):
+            return True
+        return False
+
+    def _sample_corpus_passage_unlocked(self, corpus_key: str, *, include_code: bool = False) -> Tuple[str, str]:
+        """Draw one clean training passage `(passage_text, source_badge)` from `corpus_key` (SEL & code excluded by default unless `include_code=True`)."""
         import bz2
         import random
 
@@ -1737,7 +1845,7 @@ class BigBabyTalkKinderaEngine:
             rng = random.Random(int(time.time() * 1000) & 0xFFFFFFFF)
             self._corpus_rng = rng
 
-        sub_choices = (
+        base_choices = (
             "corpus_tinystories",
             "corpus_plays",
             "corpus_preschool",
@@ -1745,9 +1853,64 @@ class BigBabyTalkKinderaEngine:
             "corpus_lexicon",
             "corpus_instruct",
             "corpus_simplewiki",
+            "corpus_chess",
         )
+        sub_choices = base_choices + (("corpus_sel_code",) if include_code else ())
         eff_key = rng.choice(sub_choices) if corpus_key == "corpus_blended" else corpus_key
+        if eff_key == "corpus_sel_code" and not include_code and corpus_key != "corpus_sel_code":
+            eff_key = "corpus_schoolhouse"
         cache_sel = Path.home() / ".cache" / "sel"
+
+        if eff_key == "corpus_chess":
+            chess_lessons = (
+                (
+                    "In chess, White has a knight on g1, pawns on e4 and d4, and a bishop on c4. What is a strong opening move for the knight?",
+                    "I move my knight from g1 to f3 to develop toward the center, guard d4 and e5, and prepare kingside castling!",
+                ),
+                (
+                    "How does a pawn move and capture on the chessboard?",
+                    "A pawn pushes straight forward one square (or two squares from its starting rank) and captures one square diagonally forward!",
+                ),
+                (
+                    "White's bishop stands on c4 and Queen stands on f3 while Black's pawn on f7 is defended only by the Black king on e8. Which tactical move wins immediately?",
+                    "I play queen f3 takes pawn on f7 for checkmate, because the bishop on c4 protects the queen on f7!",
+                ),
+                (
+                    "White's knight on e5 can jump to d7 or f7, where Black's king is on e8, queen is on d8, and rook is on h8. Which move forks two major pieces?",
+                    "I play knight e5 takes pawn on f7, creating a royal fork against Black's queen on d8 and rook on h8!",
+                ),
+                (
+                    "How do rooks and bishops cooperate in the middlegame?",
+                    "Bishops slice across long open diagonals while rooks seize open files and invade the seventh rank to attack enemy pawns!",
+                ),
+                (
+                    "Black's rook checks White's king along the e-file while White has a bishop that can block on e2 or king castling safety. What is the first rule when in check?",
+                    "When our king is in check, we must get out of check immediately by moving the king to a safe square, blocking the check, or capturing the checking piece!",
+                ),
+                (
+                    "In Italian Game middlegame play, why should we avoid moving the same piece twice in the opening unless winning material?",
+                    "Developing a fresh knight or bishop gains tempo, connects our rooks, and controls central squares e4, d4, e5, and d5!",
+                ),
+                (
+                    "White has a rook on e1 and an open e-file while Black's king is still uncastled on e8. Which rook move seizes the file?",
+                    "I bring our rook onto the open e-file and press down toward e7 and e8 so Black's uncastled king stays pinned in the center!",
+                ),
+            )
+            q_c, a_c = rng.choice(chess_lessons)
+            ep_c = f'"{q_c}" asked Sam.\nLily said, "{a_c}"'
+            return (ep_c, "Chess Fundamentals, Openings & Tactics")
+
+        if eff_key == "corpus_sel_code":
+            try:
+                from bigbabytalk.procedural_subjects import _render_sel_code_episode, format_episode_play_style
+                ep = format_episode_play_style(_render_sel_code_episode(rng, exclude_heldout=True)).strip()
+                return (ep, "Selection Calculus (SEL Code Compiler)")
+            except Exception:
+                return (
+                    '"Does this SEL code compile? `net = embed(V, 64) >> ffn(64, 128) >> out(64, V)`" asked Sam.\n'
+                    'Lily said, "Yes, that SEL program compiles cleanly across all stage widths!"',
+                    "Selection Calculus (SEL Code)",
+                )
 
         if eff_key == "corpus_tinystories":
             for fn in ("tinystories_train.txt", "tinystories_train_400mb.txt", "tinystories.txt"):
@@ -1833,7 +1996,10 @@ class BigBabyTalkKinderaEngine:
                 self._cached_dolly_pairs = pairs
                 dolly_cache = pairs
             if dolly_cache:
-                return (str(rng.choice(dolly_cache))[:900].strip(), "Open Dialogue (Dolly-15k)")
+                for _try in range(8):
+                    cand_d = str(rng.choice(dolly_cache))[:900].strip()
+                    if include_code or not self._looks_like_code_passage(cand_d):
+                        return (cand_d, "Open Dialogue (Dolly-15k)")
 
         if eff_key == "corpus_simplewiki":
             wiki_cache = getattr(self, "_cached_simplewiki_paras", None)
@@ -1863,12 +2029,23 @@ class BigBabyTalkKinderaEngine:
                 self._cached_simplewiki_paras = paras_w
                 wiki_cache = paras_w
             if wiki_cache:
-                p_txt = str(rng.choice(wiki_cache))
-                return (f'"Tell me an encyclopedic fact." said James.\nLily said, "{p_txt}"', "Simple English Wikipedia")
+                for _try in range(6):
+                    p_txt = str(rng.choice(wiki_cache))
+                    if include_code or not self._looks_like_code_passage(p_txt):
+                        return (f'"Tell me an encyclopedic fact." said James.\nLily said, "{p_txt}"', "Simple English Wikipedia")
 
         if eff_key == "corpus_lexicon":
             try:
-                from bigbabytalk.thesaurus import wordnet_synonym_antonym_entries
+                from bigbabytalk.thesaurus import wordnet_reverse_dictionary_entries, wordnet_synonym_antonym_entries
+                if rng.random() < 0.50:
+                    rev_entries = wordnet_reverse_dictionary_entries()
+                    hw, pos_lbl, defn, syns, _ = rng.choice(rev_entries)
+                    syn_tail = f" (thesaurus synonyms: {', '.join(syns[:4])})" if syns else ""
+                    ep = (
+                        f'"Vocabulary Puzzle ({pos_lbl}) — which word matches this dictionary definition: \'{defn}\'?" asked Sam.\n'
+                        f'Lily said, "That definition describes the {pos_lbl} \'{hw}\'{syn_tail}!"'
+                    )
+                    return (ep, "Reverse Dictionary + WordNet Thesaurus")
                 lex_entries = wordnet_synonym_antonym_entries()
                 hw, syns, ants, pos_lbl, gloss = rng.choice(lex_entries)
                 syn_str = ", ".join(syns[:4])
@@ -1882,10 +2059,12 @@ class BigBabyTalkKinderaEngine:
             except Exception:
                 pass
 
-        # Default / `corpus_schoolhouse`: full procedural schoolhouse + Counting + Word Bag + Synonyms/Antonyms + Telephone
+        # Default / `corpus_schoolhouse`: full procedural schoolhouse (SEL code excluded by default unless `include_code=True`!)
         try:
-            from bigbabytalk.procedural_subjects import render_schoolhouse_episode
-            return (render_schoolhouse_episode(rng, exclude_heldout=True).strip(), "Procedural Schoolhouse + WordNet/Faker")
+            from bigbabytalk.procedural_subjects import ALL_SUBJECTS, DEFAULT_NON_CODE_SUBJECTS, render_schoolhouse_episode
+            subjs = ALL_SUBJECTS if include_code else DEFAULT_NON_CODE_SUBJECTS
+            badge_lbl = "Procedural Schoolhouse + SEL Code" if include_code else "Procedural Schoolhouse (No Code)"
+            return (render_schoolhouse_episode(rng, subjects=subjs, exclude_heldout=True).strip(), badge_lbl)
         except Exception:
             return (
                 '"Counting — how many words are in this sentence: \'Warm lanterns glowed beside the quiet harbor.\'?" asked Sam.\n'
@@ -1901,6 +2080,7 @@ class BigBabyTalkKinderaEngine:
         max_passages: int = 1,
         lr: float = 1.6e-4,
         finalize: bool = False,
+        include_code: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Train live weights on `corpus_key` strictly for a wall-clock `slice_ms` slice (next-token cross-entropy)."""
         import math
@@ -1913,6 +2093,8 @@ class BigBabyTalkKinderaEngine:
             "corpus_lexicon",
             "corpus_instruct",
             "corpus_simplewiki",
+            "corpus_chess",
+            "corpus_sel_code",
         }
         ckey = corpus_key if corpus_key in valid_keys else "corpus_blended"
         budget_s = max(0.04, min(1.25, float(slice_ms) / 1000.0))
@@ -1948,8 +2130,11 @@ class BigBabyTalkKinderaEngine:
             Em_mat = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
             P_mat = np.asarray(self.pg.params["posenc0.P"], dtype=np.float32)
 
+            if include_code is not None:
+                self._corpus_include_code = bool(include_code)
+            eff_include_code = bool(getattr(self, "_corpus_include_code", False)) or (ckey == "corpus_sel_code")
             while True:
-                passage, src_badge = self._sample_corpus_passage_unlocked(ckey)
+                passage, src_badge = self._sample_corpus_passage_unlocked(ckey, include_code=eff_include_code)
                 full_ids = list(tok.encode(passage))
                 if len(full_ids) > min(512, L_max - 4):
                     keep_n = min(512, L_max - 4)
@@ -2233,8 +2418,9 @@ class BigBabyTalkKinderaEngine:
         options: Sequence[str],
         *,
         requested_model: str = "biggest-lily-943m",
+        temperature: float = 0.68,
     ) -> Dict[str, Any]:
-        """Prefill `prompt_text` once and score candidate continuations via shared-prefix KV cache."""
+        """Prefill `prompt_text` once and score/sample candidate continuations via shared-prefix KV cache."""
         clean_opts = [str(o) for o in options if str(o).strip()]
         if not clean_opts:
             return {"ok": False, "best_option": "", "best_index": -1, "scores": []}
@@ -2301,7 +2487,31 @@ class BigBabyTalkKinderaEngine:
                     ll += float(lp_vec[c_ids[depth_idx]])
                 scores.append(ll / float(len(c_ids)))
 
-            best_idx = int(np.argmax(np.asarray(scores, dtype=np.float64)))
+            arr_sc = np.asarray(scores, dtype=np.float64)
+            # Apply anti-repeat penalty to options recently picked across turns so she doesn't lock onto 1 static move!
+            recent_opts = list(getattr(self, "_recent_scored_picks", []) or [])
+            eff_opt_temp = float(getattr(self, "_temperature_override", None) or temperature)
+            adj_sc = arr_sc.copy()
+            if eff_opt_temp > 1e-4 and len(clean_opts) > 1:
+                for idx_o, opt_txt in enumerate(clean_opts):
+                    rep_cnt = sum(1 for prev_o in recent_opts[-5:] if prev_o == opt_txt)
+                    if rep_cnt > 0:
+                        adj_sc[idx_o] -= 0.48 * rep_cnt
+                scaled = (adj_sc - np.max(adj_sc)) / max(0.08, eff_opt_temp)
+                probs_o = np.exp(np.clip(scaled, -40.0, 0.0))
+                probs_o /= np.sum(probs_o)
+                # Top-p 0.90 nucleus filter so implausible garbage options stay masked out while strong options vary!
+                order_o = np.argsort(-probs_o)
+                csum_o = np.cumsum(probs_o[order_o])
+                cut_o = max(1, int(np.searchsorted(csum_o, 0.90)) + 1)
+                mask_o = np.zeros_like(probs_o)
+                mask_o[order_o[:cut_o]] = probs_o[order_o[:cut_o]]
+                probs_o = mask_o / np.sum(mask_o)
+                best_idx = int(np.random.default_rng().choice(len(clean_opts), p=probs_o))
+            else:
+                best_idx = int(np.argmax(arr_sc))
+            recent_opts.append(clean_opts[best_idx])
+            self._recent_scored_picks = recent_opts[-10:]
             self._last_gen_ids = opt_ids[best_idx]
             ranked_opts = [
                 {
@@ -2413,10 +2623,49 @@ class BigBabyTalkKinderaEngine:
                 and not is_structured_game
             )
             eff_rep_penalty = 1.05 if is_echo_or_extract else (1.08 if is_structured_game else rep_penalty)
+            # Cross-turn self-repetition guard: collect prior assistant utterances & token bigrams so Lily doesn't repeat herself across turns!
+            prior_asst_texts: List[str] = []
+            prior_asst_bigrams: Dict[int, Dict[int, int]] = {}
+            if not is_echo_or_extract:
+                asst_msgs = [
+                    str(m.get("content", "") or "").strip()
+                    for m in messages
+                    if str(m.get("role", "")) == "assistant" and str(m.get("content", "") or "").strip()
+                ]
+                # Skip initial 1-2 static persona/few-shot assistant examples when live dialogue turns exist
+                live_asst = asst_msgs[1:] if len(asst_msgs) >= 2 else []
+                for prev_a in live_asst[-4:]:
+                    low_pa = re.sub(r"\s+", " ", prev_a.lower()).strip()
+                    if len(low_pa) >= 6:
+                        prior_asst_texts.append(low_pa)
+                        pa_ids = list(tok.encode(" " + prev_a))
+                        for bi in range(len(pa_ids) - 1):
+                            t_a, t_b = int(pa_ids[bi]), int(pa_ids[bi + 1])
+                            sub_d = prior_asst_bigrams.setdefault(t_a, {})
+                            sub_d[t_b] = sub_d.get(t_b, 0) + 1
+
+            override_t = getattr(self, "_temperature_override", None)
+            allow_code_gen = bool(getattr(self, "_corpus_include_code", False))
+            code_ban_ids = getattr(self, "_cached_code_ban_ids", None)
+            if code_ban_ids is None:
+                v_sz = int(params["out0.Wo"].shape[0]) if "out0.Wo" in params else 4096
+                ban_list: List[int] = []
+                code_sub_re = re.compile(r"(?:`|>>|<<|\{\}|\[\]|::|;\s*$|embed|ffn|posenc|layernorm|SEL\b|compil|stage\s*width|d_model|def\s|function\s|#include)", re.I)
+                for tid_chk in range(v_sz):
+                    try:
+                        p_s = tok.decode([tid_chk])
+                    except Exception:
+                        continue
+                    if any(ch in p_s for ch in ("`", "{", "}", "<", ">", ";", "_", "\\", "@")) or code_sub_re.search(p_s):
+                        ban_list.append(tid_chk)
+                code_ban_ids = np.asarray(ban_list, dtype=np.int64)
+                self._cached_code_ban_ids = code_ban_ids
+
+            eff_temp = float(temperature) if (is_echo_or_extract or temperature <= 1e-4 or override_t is None) else float(override_t)
             temps = (
-                [max(0.16, temperature * 0.65), float(temperature), min(0.56, temperature * 1.30)]
-                if is_open_chat
-                else [0.0 if is_echo_or_extract else float(temperature)]
+                [max(0.32, eff_temp * 0.78), eff_temp, min(1.25, eff_temp * 1.22)]
+                if (is_open_chat or prior_asst_texts or eff_temp >= 0.45)
+                else [0.0 if is_echo_or_extract else eff_temp]
             )
             step_budget = min(cap_new, 42) if is_open_chat else cap_new
 
@@ -2439,12 +2688,20 @@ class BigBabyTalkKinderaEngine:
                     if dec.pos >= tight_seq:
                         break
                     lg = np.asarray(logits, dtype=np.float64).copy()
+                    if not allow_code_gen and code_ban_ids.size > 0:
+                        lg[code_ban_ids] -= 11.0
                     if eff_rep_penalty > 1.0 and seen:
                         recent = seen[-32:]
                         for tid in set(recent):
                             cnt = min(6, recent.count(tid))
                             pen = eff_rep_penalty ** cnt
                             lg[tid] = (lg[tid] / pen) if lg[tid] > 0 else (lg[tid] * pen)
+                    if gen_ids and prior_asst_bigrams:
+                        nxt_counts = prior_asst_bigrams.get(gen_ids[-1])
+                        if nxt_counts:
+                            for n_tid, b_cnt in nxt_counts.items():
+                                b_pen = 1.24 ** min(4, b_cnt)
+                                lg[n_tid] = (lg[n_tid] / b_pen) if lg[n_tid] > 0 else (lg[n_tid] * b_pen)
                     base_probs = np.exp(lg - np.max(lg))
                     base_probs /= np.sum(base_probs)
                     if cand_temp <= 1e-4:
@@ -2503,7 +2760,22 @@ class BigBabyTalkKinderaEngine:
                     else 0.0
                 )
                 len_pen = 0.8 if len(cand_txt) < 6 else 0.0
-                score = mean_lp + sim_bonus + dyadic_bonus - storybook_pen - len_pen
+                cross_turn_rep_pen = 0.0
+                if prior_asst_texts and low_c:
+                    import difflib as _dl
+                    norm_c = re.sub(r"[^a-z0-9\s]", "", low_c).strip()
+                    for prev_pa in prior_asst_texts:
+                        norm_pa = re.sub(r"[^a-z0-9\s]", "", prev_pa).strip()
+                        if norm_c and norm_pa:
+                            ratio = _dl.SequenceMatcher(None, norm_c, norm_pa).ratio()
+                            if ratio >= 0.78:
+                                cross_turn_rep_pen += 3.6 * ratio
+                code_drift_pen = (
+                    6.5
+                    if (not allow_code_gen and (self._looks_like_code_passage(cand_txt) or re.search(r"\b(sel|compile|compiles|pipeline|width|widths|embed|ffn)\b", low_c)))
+                    else 0.0
+                )
+                score = mean_lp + sim_bonus + dyadic_bonus - storybook_pen - len_pen - cross_turn_rep_pen - code_drift_pen
                 if score > best_score or not best_pieces:
                     best_score = score
                     best_pieces = pieces
@@ -2547,13 +2819,16 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
 
         def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
             body = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
-            self.wfile.flush()
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
@@ -2642,14 +2917,28 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 return
 
             if self.path.startswith("/v1/corpora/train_slice"):
+                inc_raw = body.get("include_code", None)
                 out = engine.train_corpus_time_slice(
                     str(body.get("corpus", "corpus_blended") or "corpus_blended"),
                     slice_ms=float(body.get("slice_ms", 160.0)),
                     max_passages=int(body.get("max_passages", 1)),
                     lr=float(body.get("lr", 1.6e-4)),
                     finalize=bool(body.get("finalize", False)),
+                    include_code=bool(inc_raw) if inc_raw is not None else None,
                 )
                 self._send_json(200, out)
+                return
+
+            if self.path.startswith("/v1/corpora/settings"):
+                with engine._lock:
+                    if "include_code" in body:
+                        engine._corpus_include_code = bool(body.get("include_code"))
+                    if "temperature" in body:
+                        t_in = body.get("temperature")
+                        engine._temperature_override = None if t_in is None else float(np.clip(float(t_in), 0.05, 1.50))
+                    cur_inc = bool(getattr(engine, "_corpus_include_code", False))
+                    cur_temp = float(getattr(engine, "_temperature_override", None) or 0.72)
+                self._send_json(200, {"ok": True, "include_code": cur_inc, "temperature": round(cur_temp, 2)})
                 return
 
             if self.path.startswith("/v1/sleep"):
@@ -2726,7 +3015,8 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 opts_in = body.get("options") or []
                 opts_list = [str(x) for x in opts_in] if isinstance(opts_in, list) else []
                 req_m = str(body.get("model", "biggest-lily-943m"))
-                self._send_json(200, engine.score_options(prompt_s, opts_list, requested_model=req_m))
+                opt_t = float(body.get("temperature", 0.68))
+                self._send_json(200, engine.score_options(prompt_s, opts_list, requested_model=req_m, temperature=opt_t))
                 return
 
             if not self.path.startswith("/v1/chat/completions"):
@@ -2736,7 +3026,7 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
             messages = body.get("messages", [])
             req_model = str(body.get("model", "bigger-lily-202m"))
             stream = bool(body.get("stream", False))
-            temp = float(body.get("temperature", 0.40))
+            temp = float(body.get("temperature", 0.72))
             top_p = float(body.get("top_p", 0.90))
             max_tok = int(body.get("max_tokens", 80) or 80)
 
