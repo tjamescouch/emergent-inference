@@ -29,6 +29,10 @@ import numpy as np
 
 THIS_FILE = Path(__file__).resolve()
 REPO_ROOT = THIS_FILE.parents[1]
+for cand_bbt_root in (REPO_ROOT.parent / "bbt-modern-plays", REPO_ROOT.parent / "bigbabytalk"):
+    if (cand_bbt_root / "bigbabytalk").is_dir() and str(cand_bbt_root) not in sys.path:
+        sys.path.insert(0, str(cand_bbt_root))
+        break
 for cand_pkg_root in (REPO_ROOT, REPO_ROOT / "src"):
     if (cand_pkg_root / "emergent_inference").is_dir() and str(cand_pkg_root) not in sys.path:
         sys.path.insert(0, str(cand_pkg_root))
@@ -94,23 +98,15 @@ def parse_inline_tool_calls(reply_text: str) -> Tuple[str, List[Dict[str, Any]]]
     return cleaned, calls
 
 
-def format_kindera_messages_to_bpe_prompt(
+def _format_kindera_messages_with_eviction(
     messages: Sequence[Dict[str, Any]],
     encode_fn: Callable[[str], Sequence[int]],
     *,
     context_limit: int = 2048,
     reserve_new_tokens: int = 96,
     speaker_name: str = "James",
-) -> str:
-    """Translate Kindera `[system, user, assistant, tool]` messages into BigBabyTalk native-BPE turns.
-
-    - Strips markdown runtime headers (`role == "system"`) so zero untrained markdown boilerplate
-      pollutes her storybook / modern-play / schoolhouse attention heads.
-    - Preserves Turn-0 bare opening `"` (`0` persona-name tokens leaked on Turn 0!) and Turn-1+
-      pre-quote `Lily said, "` (`stop_on_quote=True`), matching `chat_big_kid.py` 1-to-1.
-    - Folds workspace `role == "tool"` results into compact dialogue lines so she can inspect
-      file listings, `.sel` snippets, and `check_sel` verdicts inside her native register.
-    """
+) -> Tuple[str, str]:
+    """Translate Kindera messages into native-BPE turns AND return any older turns about to slide out of the window."""
     turns: List[Tuple[str, str, str | None]] = []
     pending_user: str | None = None
     pending_verb: str = "said"
@@ -126,7 +122,6 @@ def format_kindera_messages_to_bpe_prompt(
             content = str(raw_content or "").strip()
 
         if role == "system":
-            # Ignore Layer-1/2/3 markdown headers; keep only explicit `[Earlier: ...]` self-notes if present
             if content.startswith("[Earlier:") and len(content) <= 220:
                 note = _normalize_chat_utterance(content.strip("[]"))
                 turns.append((note, "said", "Okay, I remember."))
@@ -166,19 +161,43 @@ def format_kindera_messages_to_bpe_prompt(
     budget = max(128, int(context_limit) - int(reserve_new_tokens) - 8)
     used = len(encode_fn(cur))
     kept: List[str] = []
+    evicted: List[str] = []
     n_hist = len(turns)
+    overflowed = False
     for rev_i, (pu, pv, pk) in enumerate(reversed(turns)):
         orig_idx = n_hist - 1 - rev_i
         pk_txt = pk or "Okay."
         lily_turn = f'"{pk_txt}" said Lily.\n' if orig_idx == 0 else f'Lily said, "{pk_txt}"\n'
         seg = f'"{pu}" {pv} {speaker_name}.\n{lily_turn}'
-        sl = len(encode_fn(seg))
-        if used + sl > budget:
-            break
-        kept.append(seg)
-        used += sl
+        if not overflowed:
+            sl = len(encode_fn(seg))
+            if used + sl <= budget:
+                kept.append(seg)
+                used += sl
+                continue
+            overflowed = True
+        evicted.append(seg)
     kept.reverse()
-    return "".join(kept) + cur
+    evicted.reverse()
+    return ("".join(kept) + cur, "".join(evicted))
+
+
+def format_kindera_messages_to_bpe_prompt(
+    messages: Sequence[Dict[str, Any]],
+    encode_fn: Callable[[str], Sequence[int]],
+    *,
+    context_limit: int = 2048,
+    reserve_new_tokens: int = 96,
+    speaker_name: str = "James",
+) -> str:
+    prompt_str, _ = _format_kindera_messages_with_eviction(
+        messages,
+        encode_fn,
+        context_limit=context_limit,
+        reserve_new_tokens=reserve_new_tokens,
+        speaker_name=speaker_name,
+    )
+    return prompt_str
 
 
 MAX_ACT_SEQ_TOKENS: int = 64
@@ -218,6 +237,10 @@ class BigBabyTalkKinderaEngine:
         self._act_valid_tokens: int = 1
         self._context_seq: int = 0
         self._context_history: List[Dict[str, Any]] = []
+        self._auto_sleep_enabled: bool = True  # ON by default: never let context slide out without Force Sleep!
+        self._auto_sleep_count: int = 0
+        self._last_eviction_sha: str = ""
+        self._last_auto_sleep_info: Optional[Dict[str, Any]] = None
         # Fixed-size preallocated 8.0 MiB float32 output scratch buffer (reused on every /v1/weights/slice call)
         self._fixed_slice_buf = np.empty((MAX_SLICE_VOXELS,), dtype="<f4")
         self._init_fixed_activation_buffers_unlocked()
@@ -456,26 +479,86 @@ class BigBabyTalkKinderaEngine:
         except Exception:
             pass
 
-    def force_sleep_consolidate(self, sleep: bool = True) -> Dict[str, Any]:
-        """Enter or exit forced sleep mode; on sleep entry, consolidate, save live tensors to disk, & flush DiLoCo deltas."""
+    def _consolidate_evicted_text_unlocked(self, evicted_text: str, reason: str = "context_slide") -> Optional[Dict[str, Any]]:
+        """Automatically consolidate context about to slide out of the window into synaptic weights, DiLoCo inbox, and disk!"""
+        clean_ev = (evicted_text or "").strip()
+        if not clean_ev:
+            return None
+        import hashlib
+        ev_sha = hashlib.sha256(clean_ev.encode("utf-8")).hexdigest()[:16]
+        if ev_sha == getattr(self, "_last_eviction_sha", ""):
+            return self._last_auto_sleep_info
+        self._last_eviction_sha = ev_sha
+
+        tok = self.pg.tokenizer
+        ev_ids = list(tok.encode(clean_ev))[:256]
+        if ev_ids and "out0.Wo" in self.pg.params:
+            # Capture semantic trace of sliding-out span via forward probe and consolidate gently into readout weights
+            self._capture_probe_unlocked(clean_ev[-520:])
+            nf = self._last_nf
+            if nf is not None:
+                wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+                nf_norm = nf / max(1e-6, float(np.linalg.norm(nf)))
+                unique_ids = list(dict.fromkeys(tid for tid in ev_ids if 0 <= tid < wo.shape[0]))[:48]
+                if unique_ids:
+                    wo[unique_ids] += np.float32(1.8e-4) * nf_norm[None, :]
+                    # Gentle 2% homeostatic relaxation toward anchor to prevent drift accumulation
+                    self.pg.params["out0.Wo"] = self._anchor_wo + np.float32(0.98) * (wo - self._anchor_wo)
+                    self._update_count += 1
+                    self._last_action_text = f"auto_sleep({reason}:{len(ev_ids)}tok)"
+
+        exported = self._export_online_diloco_delta_unlocked()
+        saved_disk = self._save_sleep_tensors_to_disk_unlocked()
+        self._auto_sleep_count = int(getattr(self, "_auto_sleep_count", 0)) + 1
+        info = {
+            "triggered": True,
+            "reason": reason,
+            "auto_sleep_count": self._auto_sleep_count,
+            "evicted_tokens": len(ev_ids),
+            "evicted_chars": len(clean_ev),
+            "saved_disk": saved_disk,
+            "exported_diloco": exported,
+            "timestamp_ms": int(time.time() * 1000),
+        }
+        self._last_auto_sleep_info = info
+        return info
+
+    def force_sleep_consolidate(
+        self,
+        sleep: bool = True,
+        *,
+        evicted_text: str = "",
+        reason: str = "manual_force_sleep",
+    ) -> Dict[str, Any]:
+        """Enter or exit forced sleep mode; on sleep entry (or pre-eviction auto-sleep), consolidate & save tensors to disk."""
         with self._lock:
-            self._sleeping = bool(sleep)
+            is_auto = reason != "manual_force_sleep" or bool(evicted_text)
+            if not is_auto:
+                self._sleeping = bool(sleep)
             exported = None
             saved_disk = None
+            auto_info = None
             if sleep:
-                exported = self._export_online_diloco_delta_unlocked()
-                # Gentle homeostatic synaptic downscaling (5% decay toward anchor after exporting DiLoCo delta)
-                if "out0.Wo" in self.pg.params:
-                    cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
-                    self.pg.params["out0.Wo"] = self._anchor_wo + 0.95 * (cur_wo - self._anchor_wo)
-                if self._w2_key in self.pg.params:
-                    cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
-                    self.pg.params[self._w2_key] = self._anchor_w2 + 0.95 * (cur_w2 - self._anchor_w2)
-                saved_disk = self._save_sleep_tensors_to_disk_unlocked()
+                if evicted_text.strip():
+                    auto_info = self._consolidate_evicted_text_unlocked(evicted_text, reason=reason)
+                    exported = (auto_info or {}).get("exported_diloco")
+                    saved_disk = (auto_info or {}).get("saved_disk")
+                else:
+                    exported = self._export_online_diloco_delta_unlocked()
+                    if "out0.Wo" in self.pg.params:
+                        cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+                        self.pg.params["out0.Wo"] = self._anchor_wo + 0.95 * (cur_wo - self._anchor_wo)
+                    if self._w2_key in self.pg.params:
+                        cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
+                        self.pg.params[self._w2_key] = self._anchor_w2 + 0.95 * (cur_w2 - self._anchor_w2)
+                    saved_disk = self._save_sleep_tensors_to_disk_unlocked()
                 gc.collect()
             return {
                 "ok": True,
-                "sleeping": bool(self._sleeping),
+                "sleeping": bool(getattr(self, "_sleeping", False)),
+                "auto_sleep_on_context_slide": bool(getattr(self, "_auto_sleep_enabled", True)),
+                "auto_sleep_count": int(getattr(self, "_auto_sleep_count", 0)),
+                "auto_consolidation": auto_info,
                 "update_count": int(self._update_count),
                 "exported_diloco": exported,
                 "saved_disk": saved_disk,
@@ -697,10 +780,11 @@ class BigBabyTalkKinderaEngine:
         }
 
     def get_mech_interp(self) -> Dict[str, Any]:
-        with self._lock:
-            if not self._last_mech:
-                self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
-            return dict(self._last_mech)
+        if not self._last_mech:
+            with self._lock:
+                if not self._last_mech:
+                    self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+        return dict(self._last_mech)
 
     @staticmethod
     def _classify_tensor_name(name: str, nl: int) -> Tuple[int, str, int]:
@@ -758,14 +842,15 @@ class BigBabyTalkKinderaEngine:
         }
 
     def get_weights_catalog(self) -> Dict[str, Any]:
-        """Enumerate all parameter tensors in the active model for the CT-Scanner viewer."""
-        with self._lock:
-            self._refresh_anchors_if_reloaded_unlocked()
-            params = self.pg.params
-            live_acts = getattr(self, "_live_act_tensors", None) or {}
-            if not live_acts:
-                self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
-                live_acts = getattr(self, "_live_act_tensors", None) or {}
+        """Enumerate all parameter tensors in the active model for the CT-Scanner viewer (lock-free after boot!)."""
+        if not getattr(self, "_live_act_tensors", None):
+            with self._lock:
+                self._refresh_anchors_if_reloaded_unlocked()
+                if not getattr(self, "_live_act_tensors", None):
+                    self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+        if True:
+            params = dict(self.pg.params)
+            live_acts = dict(getattr(self, "_live_act_tensors", None) or {})
             combined: Dict[str, np.ndarray] = {**params, **live_acts}
             nl = int(self.pg.spec.NL)
             cache = getattr(self, "_static_tensor_stats", None)
@@ -923,8 +1008,12 @@ class BigBabyTalkKinderaEngine:
         plane: str = "axial",
         coord: int = -1,
     ) -> Tuple[bytes, Dict[str, Any]]:
-        """Extract an Axial (`XY`), Coronal (`ZY`), or Sagittal (`ZX`) Multiplanar Reformat float32 slice."""
-        with self._lock:
+        """Extract an Axial (`XY`), Coronal (`ZY`), or Sagittal (`ZX`) Multiplanar Reformat float32 slice (lock-free!)."""
+        if not getattr(self, "_live_act_tensors", None):
+            with self._lock:
+                if not getattr(self, "_live_act_tensors", None):
+                    self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
+        if True:
             params = self.pg.params
             live_acts = getattr(self, "_live_act_tensors", None) or {}
             if name not in params and name not in live_acts:
@@ -1020,10 +1109,14 @@ class BigBabyTalkKinderaEngine:
                 mat_view = mat
 
             n_vox = int(mat_view.size)
-            fixed_buf = getattr(self, "_fixed_slice_buf", None)
+            tls = getattr(self, "_slice_tls", None)
+            if tls is None:
+                tls = threading.local()
+                self._slice_tls = tls
+            fixed_buf = getattr(tls, "fixed_buf", None)
             if fixed_buf is None or fixed_buf.size < MAX_SLICE_VOXELS:
                 fixed_buf = np.empty((MAX_SLICE_VOXELS,), dtype="<f4")
-                self._fixed_slice_buf = fixed_buf
+                tls.fixed_buf = fixed_buf
             flat = fixed_buf[:n_vox]
             np.copyto(flat, mat_view.reshape(-1), casting="unsafe")
             v_rows, v_cols = int(mat_view.shape[0]), int(mat_view.shape[1])
@@ -1554,6 +1647,473 @@ class BigBabyTalkKinderaEngine:
                 "update_count": int(self._update_count),
             }
 
+    def get_corpora_catalog(self) -> Dict[str, Any]:
+        """Return all exposed local zero-API training corpora and cumulative timed training telemetry."""
+        cache_sel = Path.home() / ".cache" / "sel"
+        stats_map: Dict[str, Dict[str, Any]] = getattr(self, "_corpus_stats", None) or {}
+        catalog = [
+            {
+                "key": "corpus_blended",
+                "title": "All Corpora (Balanced Anti-Forgetting Blend)",
+                "icon": "🌈",
+                "source": "Interleaved Storybooks + Modern Plays + Preschool + Schoolhouse + WordNet/Dictionary + Dialogue + SimpleWiki",
+                "license": "CC0 / Public Domain / Princeton WordNet BSD / Open Benchmarks",
+                "available": True,
+            },
+            {
+                "key": "corpus_tinystories",
+                "title": "Storybooks & Nursery Tales (Core BPE Corpus)",
+                "icon": "📖",
+                "source": str(cache_sel / "tinystories_train.txt"),
+                "license": "CDLA-Sharing-1.0 / Core BPE Story Shards (2.23 GB)",
+                "available": (cache_sel / "tinystories_train.txt").is_file() or (cache_sel / "tinystories.txt").is_file(),
+            },
+            {
+                "key": "corpus_plays",
+                "title": "Modern Prose Plays (Standard Ebooks Drama)",
+                "icon": "🎭",
+                "source": str(cache_sel / "standard_ebooks_drama_v1.jsonl"),
+                "license": "CC0-1.0 Public Domain Modern Multi-Speaker Prose",
+                "available": (cache_sel / "standard_ebooks_drama_v1.jsonl").is_file(),
+            },
+            {
+                "key": "corpus_preschool",
+                "title": "Preschool Benchmarks (bAbI + ARC-Easy Train)",
+                "icon": "🧩",
+                "source": str(cache_sel / "benchmarks"),
+                "license": "Permissive Train-Split Reasoning & Early Science Q&A",
+                "available": (cache_sel / "benchmarks").is_dir(),
+            },
+            {
+                "key": "corpus_schoolhouse",
+                "title": "Procedural Schoolhouse (12+ Subjects & Games)",
+                "icon": "🏫",
+                "source": "bigbabytalk.procedural_subjects (Math, Science, History, Spatial, ToM, Clue, Counting, Word Bag, Telephone)",
+                "license": "100% Symbolic Zero-Distillation PCFG + Faker + WordNet",
+                "available": True,
+            },
+            {
+                "key": "corpus_lexicon",
+                "title": "Dictionary & Thesaurus (WordNet 3.1 + /usr/share/dict)",
+                "icon": "📕",
+                "source": "Princeton WordNet 3.1 (117,659 synsets) + /usr/share/dict/words (235,886 headwords)",
+                "license": "Princeton WordNet BSD + macOS System Webster Dictionary",
+                "available": True,
+            },
+            {
+                "key": "corpus_instruct",
+                "title": "Open Dialogue & Instructions (Dolly-15k Q&A)",
+                "icon": "💬",
+                "source": str(cache_sel / "databricks-dolly-15k.jsonl"),
+                "license": "CC-BY-SA-3.0 Human-Authored Instruction & Q&A Pairs",
+                "available": (cache_sel / "databricks-dolly-15k.jsonl").is_file(),
+            },
+            {
+                "key": "corpus_simplewiki",
+                "title": "Simple English Wikipedia (Encyclopedic Articles)",
+                "icon": "🌐",
+                "source": str(cache_sel / "simplewiki-latest-pages-articles.xml.bz2"),
+                "license": "CC-BY-SA-3.0 Simple English Factual Articles",
+                "available": (cache_sel / "simplewiki-latest-pages-articles.xml.bz2").is_file(),
+            },
+        ]
+        for item in catalog:
+            st = stats_map.get(item["key"], {})
+            item["seconds_trained"] = round(float(st.get("seconds_trained", 0.0)), 2)
+            item["passages_trained"] = int(st.get("passages_trained", 0))
+            item["tokens_trained"] = int(st.get("tokens_trained", 0))
+            item["initial_nll"] = st.get("initial_nll", None)
+            item["ema_nll"] = st.get("ema_nll", None)
+            item["last_nll"] = st.get("last_nll", None)
+        return {"ok": True, "corpora": catalog}
+
+    def _sample_corpus_passage_unlocked(self, corpus_key: str) -> Tuple[str, str]:
+        """Draw one clean training passage `(passage_text, source_badge)` from `corpus_key`."""
+        import bz2
+        import random
+
+        rng: random.Random = getattr(self, "_corpus_rng", None)  # type: ignore[assignment]
+        if rng is None:
+            rng = random.Random(int(time.time() * 1000) & 0xFFFFFFFF)
+            self._corpus_rng = rng
+
+        sub_choices = (
+            "corpus_tinystories",
+            "corpus_plays",
+            "corpus_preschool",
+            "corpus_schoolhouse",
+            "corpus_lexicon",
+            "corpus_instruct",
+            "corpus_simplewiki",
+        )
+        eff_key = rng.choice(sub_choices) if corpus_key == "corpus_blended" else corpus_key
+        cache_sel = Path.home() / ".cache" / "sel"
+
+        if eff_key == "corpus_tinystories":
+            for fn in ("tinystories_train.txt", "tinystories_train_400mb.txt", "tinystories.txt"):
+                fp = cache_sel / fn
+                if fp.is_file():
+                    sz = fp.stat().st_size
+                    if sz > 4096:
+                        off = rng.randint(0, max(0, sz - 4096))
+                        with fp.open("rb") as fh:
+                            fh.seek(off)
+                            chunk = fh.read(3600).decode("utf-8", errors="ignore")
+                        stories = [s.strip() for s in chunk.split("<|endoftext|>") if len(s.strip()) >= 80]
+                        if len(stories) >= 2:
+                            return (stories[1][:900].strip(), f"TinyStories ({fn})")
+                        paras = [p.strip() for p in chunk.split("\n\n") if len(p.strip()) >= 80]
+                        if paras:
+                            return (paras[min(1, len(paras) - 1)][:900].strip(), f"TinyStories ({fn})")
+
+        if eff_key == "corpus_plays":
+            play_blocks = getattr(self, "_cached_play_blocks", None)
+            if play_blocks is None:
+                try:
+                    from bigbabytalk.procedural_subjects import load_cc0_train_play_blocks
+                    play_blocks = list(load_cc0_train_play_blocks())
+                except Exception:
+                    play_blocks = []
+                self._cached_play_blocks = play_blocks
+            if play_blocks:
+                return (str(rng.choice(play_blocks))[:900].strip(), "Standard Ebooks Modern Plays (CC0)")
+
+        if eff_key == "corpus_preschool":
+            pre_blocks = getattr(self, "_cached_preschool_texts", None)
+            if pre_blocks is None:
+                pre_list: List[str] = []
+                b_dir = cache_sel / "benchmarks"
+                if b_dir.is_dir():
+                    for jf in sorted(b_dir.rglob("*.json*"))[:12]:
+                        if "test" in jf.name.lower() or "hold" in jf.name.lower():
+                            continue
+                        try:
+                            txt_raw = jf.read_text(encoding="utf-8", errors="ignore")
+                            for ln in txt_raw.splitlines()[:400]:
+                                ln_s = ln.strip()
+                                if ln_s.startswith("{"):
+                                    obj = json.loads(ln_s)
+                                    q = str(obj.get("question") or obj.get("prompt") or obj.get("input") or "").strip()
+                                    a = str(obj.get("answer") or obj.get("target") or obj.get("output") or "").strip()
+                                    if q and a:
+                                        pre_list.append(f'"{q}" asked Sam.\nLily said, "{a}"')
+                        except Exception:
+                            pass
+                if not pre_list:
+                    try:
+                        from bigbabytalk.preschool_benchmarks import synthesize_preschool_train_episodes  # type: ignore
+                        pre_list = list(synthesize_preschool_train_episodes(seed=11, count=128))
+                    except Exception:
+                        pass
+                self._cached_preschool_texts = pre_list
+                pre_blocks = pre_list
+            if pre_blocks:
+                return (str(rng.choice(pre_blocks))[:900].strip(), "Preschool Train Benchmark")
+
+        if eff_key == "corpus_instruct":
+            dolly_p = cache_sel / "databricks-dolly-15k.jsonl"
+            dolly_cache = getattr(self, "_cached_dolly_pairs", None)
+            if dolly_cache is None:
+                pairs: List[str] = []
+                if dolly_p.is_file():
+                    try:
+                        with dolly_p.open("r", encoding="utf-8", errors="ignore") as fh:
+                            for idx, ln in enumerate(fh):
+                                if idx >= 2500:
+                                    break
+                                obj = json.loads(ln)
+                                inst = " ".join(str(obj.get("instruction", "")).split())
+                                ctx_s = " ".join(str(obj.get("context", "")).split())
+                                resp_s = " ".join(str(obj.get("response", "")).split())
+                                if 12 <= len(inst) <= 240 and 16 <= len(resp_s) <= 420:
+                                    q_full = f"{inst} ({ctx_s[:180]})" if ctx_s else inst
+                                    pairs.append(f'"{q_full}" asked James.\nLily said, "{resp_s}"')
+                    except Exception:
+                        pass
+                self._cached_dolly_pairs = pairs
+                dolly_cache = pairs
+            if dolly_cache:
+                return (str(rng.choice(dolly_cache))[:900].strip(), "Open Dialogue (Dolly-15k)")
+
+        if eff_key == "corpus_simplewiki":
+            wiki_cache = getattr(self, "_cached_simplewiki_paras", None)
+            if wiki_cache is None:
+                paras_w: List[str] = []
+                wp = cache_sel / "simplewiki-latest-pages-articles.xml.bz2"
+                if wp.is_file():
+                    try:
+                        with bz2.open(wp, "rt", encoding="utf-8", errors="ignore") as bzf:
+                            raw_xml = bzf.read(1_600_000)
+                        cleaned_xml = re.sub(r"\{\{[^}]{0,400}\}\}", " ", raw_xml)
+                        cleaned_xml = re.sub(r"\[\[(?:[^|\]]*\|)?([^\]]+)\]\]", r"\1", cleaned_xml)
+                        cleaned_xml = re.sub(r"<[^>]+>", "\n", cleaned_xml)
+                        for ln in cleaned_xml.splitlines():
+                            s = " ".join(ln.split()).strip()
+                            if (
+                                90 <= len(s) <= 520
+                                and not s.startswith(("|", "*", "#", "=", "Category:", "File:", "Image:", "&"))
+                                and s[0].isupper()
+                                and s.endswith(".")
+                            ):
+                                paras_w.append(s)
+                                if len(paras_w) >= 600:
+                                    break
+                    except Exception:
+                        pass
+                self._cached_simplewiki_paras = paras_w
+                wiki_cache = paras_w
+            if wiki_cache:
+                p_txt = str(rng.choice(wiki_cache))
+                return (f'"Tell me an encyclopedic fact." said James.\nLily said, "{p_txt}"', "Simple English Wikipedia")
+
+        if eff_key == "corpus_lexicon":
+            try:
+                from bigbabytalk.thesaurus import wordnet_synonym_antonym_entries
+                lex_entries = wordnet_synonym_antonym_entries()
+                hw, syns, ants, pos_lbl, gloss = rng.choice(lex_entries)
+                syn_str = ", ".join(syns[:4])
+                ant_str = ", ".join(ants[:4])
+                ep = (
+                    f'"Dictionary & Thesaurus lookup: define the {pos_lbl} \'{hw}\' and give its synonyms and antonyms." said Sam.\n'
+                    f'Lily said, "In the dictionary, \'{hw}\' ({pos_lbl}) means {gloss}. '
+                    f'Synonyms include {syn_str}, and antonyms include {ant_str}."'
+                )
+                return (ep, "Princeton WordNet 3.1 + /usr/share/dict")
+            except Exception:
+                pass
+
+        # Default / `corpus_schoolhouse`: full procedural schoolhouse + Counting + Word Bag + Synonyms/Antonyms + Telephone
+        try:
+            from bigbabytalk.procedural_subjects import render_schoolhouse_episode
+            return (render_schoolhouse_episode(rng, exclude_heldout=True).strip(), "Procedural Schoolhouse + WordNet/Faker")
+        except Exception:
+            return (
+                '"Counting — how many words are in this sentence: \'Warm lanterns glowed beside the quiet harbor.\'?" asked Sam.\n'
+                'Lily said, "There are 7 words in that sentence!"',
+                "Procedural Fallback",
+            )
+
+    def train_corpus_time_slice(
+        self,
+        corpus_key: str = "corpus_blended",
+        *,
+        slice_ms: float = 160.0,
+        max_passages: int = 1,
+        lr: float = 1.6e-4,
+        finalize: bool = False,
+    ) -> Dict[str, Any]:
+        """Train live weights on `corpus_key` strictly for a wall-clock `slice_ms` slice (next-token cross-entropy)."""
+        import math
+        valid_keys = {
+            "corpus_blended",
+            "corpus_tinystories",
+            "corpus_plays",
+            "corpus_preschool",
+            "corpus_schoolhouse",
+            "corpus_lexicon",
+            "corpus_instruct",
+            "corpus_simplewiki",
+        }
+        ckey = corpus_key if corpus_key in valid_keys else "corpus_blended"
+        budget_s = max(0.04, min(1.25, float(slice_ms) / 1000.0))
+        eff_lr = float(np.clip(lr, 1e-6, 4.0e-4))
+        t0 = time.perf_counter()
+        deadline = t0 + budget_s
+
+        with self._lock:
+            self._refresh_anchors_if_reloaded_unlocked()
+            if not hasattr(self, "_corpus_stats") or self._corpus_stats is None:
+                self._corpus_stats = {}
+            st = self._corpus_stats.setdefault(
+                ckey,
+                {
+                    "seconds_trained": 0.0,
+                    "passages_trained": 0,
+                    "tokens_trained": 0,
+                    "initial_nll": None,
+                    "ema_nll": None,
+                    "last_nll": None,
+                },
+            )
+            tok = self.pg.tokenizer
+            nl = int(self.pg.spec.NL)
+            L_max = int(self.pg.spec.L)
+            passages_in_slice = 0
+            tokens_in_slice = 0
+            last_nll = float(st["last_nll"] or 0.0)
+            last_passage = ""
+            last_source = ""
+            auto_sleep_evicted = False
+            slice_traces: List[Dict[str, Any]] = []
+            Em_mat = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
+            P_mat = np.asarray(self.pg.params["posenc0.P"], dtype=np.float32)
+
+            while True:
+                passage, src_badge = self._sample_corpus_passage_unlocked(ckey)
+                full_ids = list(tok.encode(passage))
+                if len(full_ids) > min(512, L_max - 4):
+                    keep_n = min(512, L_max - 4)
+                    if getattr(self, "_auto_sleep_enabled", True):
+                        ev_txt = tok.decode(full_ids[: len(full_ids) - keep_n])
+                        self._consolidate_evicted_text_unlocked(ev_txt, reason=f"{ckey}_window_slide")
+                        auto_sleep_evicted = True
+                    full_ids = full_ids[-keep_n:]
+                if len(full_ids) < 6:
+                    if time.perf_counter() >= deadline and passages_in_slice > 0:
+                        break
+                    continue
+
+                train_ids = full_ids[-48:]
+                now_probe = time.perf_counter()
+                need_deep_probe = (
+                    self._last_nf is None
+                    or (now_probe - float(getattr(self, "_last_corpus_probe_perf", 0.0))) >= 2.50
+                )
+
+                cur_wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+                cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
+
+                if need_deep_probe:
+                    probe_ids = train_ids[-28:]
+                    _ = self._capture_probe_unlocked(tok.decode(probe_ids))
+                    self._last_corpus_probe_perf = time.perf_counter()
+                    bufs = self._live_act_buffers
+                    tail_t = min(len(probe_ids), MAX_ACT_SEQ_TOKENS)
+                    resid_seq = np.asarray(bufs[f"act{nl - 1}.resid"][: max(2, tail_t - 1)], dtype=np.float32)
+                    ffn_seq = np.asarray(bufs[f"act{nl - 1}.ffn"][: max(2, tail_t - 1)], dtype=np.float32)
+                    nf_seq = _layernorm_np(resid_seq).astype(np.float32)
+                    targets = np.asarray(probe_ids[-max(2, tail_t - 1) :], dtype=np.int64)
+                else:
+                    # Fast multi-token readout stream (~4ms/passage) anchored by latest 24-layer residual context
+                    arr_ids = np.asarray(train_ids, dtype=np.int64)
+                    T_f = int(arr_ids.shape[0])
+                    h_emb = Em_mat[arr_ids[:-1]] + P_mat[: T_f - 1]
+                    if self._last_nf is not None:
+                        h_emb = np.float32(0.65) * _layernorm_np(h_emb).astype(np.float32) + np.float32(0.35) * self._last_nf[None, :]
+                    nf_seq = _layernorm_np(h_emb).astype(np.float32)
+                    ffn_seq = None
+                    targets = arr_ids[1:]
+
+                S = int(targets.shape[0])
+                if S >= 2:
+                    logits_seq = (nf_seq @ cur_wo.T).astype(np.float64)
+                    mx = np.max(logits_seq, axis=-1, keepdims=True)
+                    ex = np.exp(logits_seq - mx)
+                    probs_seq = ex / np.sum(ex, axis=-1, keepdims=True)
+                    row_idx = np.arange(S)
+                    tgt_probs = np.clip(probs_seq[row_idx, targets], 1e-12, 1.0)
+                    step_nll = float(-np.mean(np.log(tgt_probs)))
+                    last_nll = step_nll
+
+                    if st["initial_nll"] is None:
+                        st["initial_nll"] = round(step_nll, 4)
+                    prev_ema = st["ema_nll"]
+                    st["ema_nll"] = round(step_nll if prev_ema is None else (0.85 * float(prev_ema) + 0.15 * step_nll), 4)
+                    st["last_nll"] = round(step_nll, 4)
+
+                    grad_logits = (-probs_seq).astype(np.float32)
+                    grad_logits[row_idx, targets] += np.float32(1.0)
+                    grad_logits *= np.float32(1.0 / max(1, S))
+
+                    d_wo = eff_lr * (grad_logits.T @ nf_seq)
+                    delta_wo = np.float32(0.9995) * (cur_wo - self._anchor_wo) + d_wo
+                    max_ball = 0.048
+                    wo_n = float(np.linalg.norm(delta_wo))
+                    if wo_n > max_ball:
+                        delta_wo = delta_wo * np.float32(max_ball / wo_n)
+                    new_wo = self._anchor_wo + delta_wo
+                    self.pg.params["out0.Wo"] = new_wo
+
+                    if ffn_seq is not None and ffn_seq.shape[0] == S:
+                        d_h_seq = grad_logits @ cur_wo
+                        dh_norms = np.linalg.norm(d_h_seq, axis=-1, keepdims=True)
+                        scale_dh = np.where(dh_norms > 1.0, 1.0 / np.maximum(dh_norms, 1e-6), 1.0).astype(np.float32)
+                        d_w2 = eff_lr * ((d_h_seq * scale_dh).T @ ffn_seq)
+                        delta_w2 = np.float32(0.9995) * (cur_w2 - self._anchor_w2) + d_w2
+                        w2_n = float(np.linalg.norm(delta_w2))
+                        if w2_n > max_ball:
+                            delta_w2 = delta_w2 * np.float32(max_ball / w2_n)
+                        new_w2 = self._anchor_w2 + delta_w2
+                        self.pg.params[self._w2_key] = new_w2
+                        self._last_step_dw = d_w2[:24, :32].copy()
+
+                    self._update_count += 1
+                    self._last_reward = round(max(0.5, 2.0 - min(1.4, step_nll * 0.18)), 3)
+                    self._last_action_text = f"📚 {ckey.replace('corpus_', '')} · NLL {step_nll:.3f}"
+
+                    if need_deep_probe:
+                        prev_act = self._last_mech.get("activation_matrix", [])
+                        prev_attn = self._last_mech.get("attention_head_matrix", [])
+                        prev_relu = self._last_mech.get("relu_active_pct", [])
+                        new_logits = new_wo @ nf_seq[-1]
+                        self._rebuild_mech_snapshot_unlocked(prev_act, prev_attn, prev_relu, new_logits, len(train_ids))
+
+                passages_in_slice += 1
+                tokens_in_slice += len(train_ids)
+                last_passage = passage
+                last_source = src_badge
+                if len(slice_traces) < 4:
+                    slice_traces.append({
+                        "source_badge": src_badge,
+                        "passage": passage[:420],
+                        "nll": round(last_nll, 4),
+                        "ema_nll": st["ema_nll"],
+                        "tokens": len(train_ids),
+                    })
+                if time.perf_counter() >= deadline or passages_in_slice >= max(1, int(max_passages)):
+                    break
+
+            elapsed_s = max(1e-4, time.perf_counter() - t0)
+            st["seconds_trained"] = float(st["seconds_trained"]) + elapsed_s
+            st["passages_trained"] = int(st["passages_trained"]) + passages_in_slice
+            st["tokens_trained"] = int(st["tokens_trained"]) + tokens_in_slice
+
+            self._record_context_snapshot_unlocked(
+                kind=f"corpus_train:{ckey}",
+                model=self._canonical_model_id_unlocked(),
+                context_limit=L_max,
+                tight_kv=len(tok.encode(last_passage[-600:])) if last_passage else 0,
+                raw_prompt=last_passage[:1200],
+                ctx_ids=tok.encode(last_passage[:600])[:96] if last_passage else [],
+                out_ids=[],
+                messages=[{"role": "system", "content": f"Timed Corpus Study ({last_source})"}],
+                output_text=f"NLL {last_nll:.4f} nats/tok (PPL {math.exp(min(10.0, max(0.0, last_nll))):.2f})",
+            )
+
+            saved_disk = None
+            exported = None
+            now_ts = time.time()
+            if finalize or (now_ts - float(getattr(self, "_last_diloco_export_ts", 0.0)) >= 12.0):
+                exported = self._export_online_diloco_delta_unlocked()
+                self._last_diloco_export_ts = now_ts
+            if finalize:
+                saved_disk = self._save_sleep_tensors_to_disk_unlocked()
+
+            ema_v = float(st["ema_nll"] or last_nll or 0.0)
+            return {
+                "ok": True,
+                "corpus": ckey,
+                "source_badge": last_source,
+                "elapsed_s": round(elapsed_s, 4),
+                "passages_in_slice": passages_in_slice,
+                "tokens_in_slice": tokens_in_slice,
+                "tokens_per_sec": round(tokens_in_slice / elapsed_s, 1),
+                "total_seconds_trained": round(float(st["seconds_trained"]), 2),
+                "total_passages_trained": int(st["passages_trained"]),
+                "total_tokens_trained": int(st["tokens_trained"]),
+                "initial_nll": st["initial_nll"],
+                "ema_nll": st["ema_nll"],
+                "last_nll": round(last_nll, 4),
+                "perplexity": round(math.exp(min(10.0, max(0.0, ema_v))), 2) if ema_v > 0 else None,
+                "last_passage": last_passage[:460],
+                "slice_traces": slice_traces,
+                "update_count": int(self._update_count),
+                "delta_w_frobenius": self._last_mech.get("delta_w_frobenius", 0.0),
+                "auto_sleep_evicted": auto_sleep_evicted,
+                "finalized_sleep_saved": bool(saved_disk),
+                "exported_diloco": exported,
+            }
+
     def health(self) -> Dict[str, Any]:
         with self._lock:
             if not getattr(self, "_override_npz", None):
@@ -1692,7 +2252,11 @@ class BigBabyTalkKinderaEngine:
             opt_ids = [list(tok.encode(" " + o.lstrip()))[:12] for o in clean_opts]
             max_opt = max((len(ids) for ids in opt_ids), default=1)
             L_use = min(L, max(48, len(p_ids) + max_opt + 4))
-            p_trim = p_ids[-(L_use - max_opt - 2) :] or [0]
+            max_p_keep = L_use - max_opt - 2
+            if getattr(self, "_auto_sleep_enabled", True) and len(p_ids) > max_p_keep:
+                ev_slice = tok.decode(p_ids[: len(p_ids) - max_p_keep])
+                self._consolidate_evicted_text_unlocked(ev_slice, reason="score_options_window_slide")
+            p_trim = p_ids[-max_p_keep:] or [0]
 
             dec = BpeSelKVCacheDecoder(params, max_seq=L_use, dtype=np.float32)
             root_logits = np.asarray(dec.prefill(p_trim), dtype=np.float64)
@@ -1788,19 +2352,26 @@ class BigBabyTalkKinderaEngine:
             self._refresh_anchors_if_reloaded_unlocked()
             params, L, canonical_model = self._select_params_and_limit(requested_model)
             cap_new = max(16, min(int(max_new_tokens or 80), min(128, L // 3)))
-            prompt_str = format_kindera_messages_to_bpe_prompt(
+            prompt_str, evicted_msg_text = _format_kindera_messages_with_eviction(
                 messages,
                 self.pg.tokenizer.encode,
                 context_limit=L,
                 reserve_new_tokens=cap_new,
             )
+            tok = self.pg.tokenizer
+            all_prompt_ids = tok.encode(prompt_str)
+            max_ctx_keep = L - cap_new - 2
+            extra_evicted = ""
+            if len(all_prompt_ids) > max_ctx_keep:
+                extra_evicted = tok.decode(all_prompt_ids[: len(all_prompt_ids) - max_ctx_keep])
+            combined_evicted = f"{evicted_msg_text}\n{extra_evicted}".strip()
+            if getattr(self, "_auto_sleep_enabled", True) and combined_evicted:
+                self._consolidate_evicted_text_unlocked(combined_evicted, reason="chat_kv_window_slide")
             if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")):
                 # Probe ONLY the active live turn (not static few-shot prefix turns!) so act0..act23 move 100% on every turn!
                 last_turn_probe = prompt_str.strip().split("\n")[-2:]
                 self._capture_probe_unlocked("\n".join(last_turn_probe) or prompt_str)
-            tok = self.pg.tokenizer
-            all_prompt_ids = tok.encode(prompt_str)
-            ctx_ids = all_prompt_ids[-(L - cap_new - 2) :]
+            ctx_ids = all_prompt_ids[-max_ctx_keep:]
             prompt_tokens = len(ctx_ids)
             tight_seq = min(L, max(64, prompt_tokens + cap_new + 4))
 
@@ -2032,6 +2603,9 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 self.wfile.write(raw_bytes)
                 self.wfile.flush()
                 return
+            if route == "/v1/corpora":
+                self._send_json(200, engine.get_corpora_catalog())
+                return
             if route == "/v1/context":
                 self._send_json(200, engine.get_context_inspector())
                 return
@@ -2067,8 +2641,23 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return
 
+            if self.path.startswith("/v1/corpora/train_slice"):
+                out = engine.train_corpus_time_slice(
+                    str(body.get("corpus", "corpus_blended") or "corpus_blended"),
+                    slice_ms=float(body.get("slice_ms", 160.0)),
+                    max_passages=int(body.get("max_passages", 1)),
+                    lr=float(body.get("lr", 1.6e-4)),
+                    finalize=bool(body.get("finalize", False)),
+                )
+                self._send_json(200, out)
+                return
+
             if self.path.startswith("/v1/sleep"):
-                out = engine.force_sleep_consolidate(sleep=bool(body.get("sleep", True)))
+                out = engine.force_sleep_consolidate(
+                    sleep=bool(body.get("sleep", True)),
+                    evicted_text=str(body.get("evicted_text", "") or ""),
+                    reason=str(body.get("reason", "manual_force_sleep") or "manual_force_sleep"),
+                )
                 self._send_json(200, out)
                 return
 
