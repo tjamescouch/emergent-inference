@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/kindera_mpl_cache")
 from pathlib import Path
 import re
 import sys
@@ -121,6 +122,8 @@ def _format_kindera_messages_with_eviction(
             ).strip()
         else:
             content = str(raw_content or "").strip()
+        if content:
+            content = content.encode("utf-8", errors="replace").decode("utf-8")
 
         if role == "system":
             if content:
@@ -496,12 +499,12 @@ class BigBabyTalkKinderaEngine:
 
     def _consolidate_evicted_text_unlocked(self, evicted_text: str, reason: str = "context_slide") -> Optional[Dict[str, Any]]:
         """Automatically consolidate context about to slide out (or Define & Recall pre-sleep teachings) into synaptic weights, DiLoCo inbox, and disk!"""
-        clean_ev = (evicted_text or "").strip()
+        clean_ev = (evicted_text or "").encode("utf-8", errors="replace").decode("utf-8").strip()
         if not clean_ev:
             return None
         import hashlib
         is_define_recall = "define_and_recall" in (reason or "")
-        ev_sha = hashlib.sha256(clean_ev.encode("utf-8")).hexdigest()[:16]
+        ev_sha = hashlib.sha256(clean_ev.encode("utf-8", errors="replace")).hexdigest()[:16]
         if not is_define_recall and ev_sha == getattr(self, "_last_eviction_sha", ""):
             return self._last_auto_sleep_info
         self._last_eviction_sha = ev_sha
@@ -1565,10 +1568,29 @@ class BigBabyTalkKinderaEngine:
 
             is_silence_foul = action_text.strip() == "__SILENCE__" or (not action_text.strip() and not self._last_gen_ids and (reward <= -18.0 or (factor is not None and float(factor) <= 0.40)))
             if is_silence_foul:
-                silence_toks: List[int] = []
+                prem_ids = getattr(self, "_cached_premature_stop_ids", None)
+                if prem_ids is None:
+                    v_sz_p = int(cur_wo.shape[0])
+                    p_list: List[int] = []
+                    for tid_p in range(v_sz_p):
+                        try:
+                            dec_p = self.pg.tokenizer.decode([tid_p])
+                        except Exception:
+                            continue
+                        if ("\n" in dec_p or '"' in dec_p) and not re.search(r"[A-Za-z0-9]", dec_p):
+                            p_list.append(tid_p)
+                    prem_ids = p_list
+                    self._cached_premature_stop_ids = prem_ids
+                # Include the EXACT generated premature-stop token(s), current argmax if it's a stop token, and highest-prob stop tokens!
+                ranked_stops = sorted(prem_ids, key=lambda idx: float(probs[idx]), reverse=True)[:12]
+                silence_toks: List[int] = [int(t) % cur_wo.shape[0] for t in (self._last_gen_ids or [])[:4]]
+                top_now = int(np.argmax(probs))
+                if top_now in prem_ids:
+                    silence_toks.append(top_now)
+                silence_toks.extend(ranked_stops)
                 for s_str in ('"', '"\n', '\n', '""'):
                     silence_toks.extend(int(t) for t in self.pg.tokenizer.encode(s_str))
-                raw_act_ids = list(dict.fromkeys(silence_toks))[:8] or [int(np.argmax(probs))]
+                raw_act_ids = list(dict.fromkeys(silence_toks))[:16] or [top_now]
             else:
                 raw_act_ids = (
                     self.pg.tokenizer.encode(" " + action_text.strip())[:10]
@@ -1578,10 +1600,14 @@ class BigBabyTalkKinderaEngine:
                 if not raw_act_ids:
                     raw_act_ids = [int(np.argmax(probs))]
 
-            # Multiplicative factor `f`: 1.25 win, 0.80 normal miss, and harsher foul/silence damping (0.52 foul, 0.42 severe foul, 0.35 silence foul!)
-            if factor is not None and float(factor) > 0:
-                mult_f = float(np.clip(float(factor), 0.25, 2.00))
-            elif reward <= -24.0 or is_silence_foul:
+            # Multiplicative factor `f`: 1.25 win, 0.80 normal miss, and harsher foul/silence damping (0.52 foul, 0.42 severe foul, 0.25 silence foul!)
+            if is_silence_foul:
+                mult_f = min(float(factor) if (factor is not None and float(factor) > 0) else 0.25, 0.25)
+            elif factor is not None and float(factor) > 0:
+                mult_f = float(np.clip(float(factor), 0.20, 2.00))
+            elif reward <= -40.0:
+                mult_f = 0.25
+            elif reward <= -24.0:
                 mult_f = 0.35
             elif reward <= -20.0:
                 mult_f = 0.42
@@ -1592,7 +1618,7 @@ class BigBabyTalkKinderaEngine:
                 mult_f = float(np.exp(np.clip(reward / 10.0, -1.75, 1.0) * np.log(1.25)))
 
             log_gain = float(np.log(mult_f))
-            eff_lr = float(np.clip(lr, 1e-6, 4.8e-4))
+            eff_lr = float(np.clip(lr, 1e-6, 5.2e-4))
 
             # Multiplicative Synaptic Scaling + Active Foul/Silence Inhibition:
             # - Wins (mult_f > 1.0): multiply up active winning token pathways by `mult_f`.
@@ -1630,16 +1656,19 @@ class BigBabyTalkKinderaEngine:
                 # Active foul & silence inhibition against offending non-stopword rows (works even when `delta_wo[tid] == 0`!)
                 if mult_f <= 0.60 and content_bad:
                     uniq_bad = list(dict.fromkeys(content_bad))
-                    inhib_scale = min(4.5, float((1.0 / max(0.25, mult_f)) - 1.0) * 1.65)
+                    inhib_cap = 9.0 if is_silence_foul else 4.5
+                    inhib_mult = 2.65 if is_silence_foul else 1.65
+                    inhib_scale = min(inhib_cap, float((1.0 / max(0.20, mult_f)) - 1.0) * inhib_mult)
                     for tid in uniq_bad:
-                        grad_logits[tid] -= (inhib_scale / float(len(uniq_bad)))
-                        grad_logits += (probs * (inhib_scale / float(len(uniq_bad))))
+                        w_share = (0.45 if (is_silence_foul and self._last_gen_ids and tid == (int(self._last_gen_ids[0]) % delta_wo.shape[0])) else (1.0 / float(len(uniq_bad))))
+                        grad_logits[tid] -= inhib_scale * w_share
+                        grad_logits += probs * (inhib_scale * w_share)
 
                 eff_target = target_text.strip() or ("I would love to play and answer clearly!" if is_silence_foul else "")
                 if eff_target:
                     tgt_ids = list(self.pg.tokenizer.encode(" " + eff_target))[:12]
                     if tgt_ids:
-                        recip_gain = min(5.0, float((1.0 / max(0.30, mult_f)) - 1.0) * 3.2)
+                        recip_gain = min(6.5 if is_silence_foul else 5.0, float((1.0 / max(0.22, mult_f)) - 1.0) * 3.2)
                         tgt_grad = np.zeros_like(probs)
                         for tid in tgt_ids:
                             tgt_grad[int(tid) % tgt_grad.shape[0]] += 1.0
@@ -1655,7 +1684,7 @@ class BigBabyTalkKinderaEngine:
 
             delta_wo = delta_wo + d_wo
             delta_w2 = delta_w2 + d_w2
-            max_ball = 0.036
+            max_ball = 0.12 if is_silence_foul else 0.055
             wo_n = float(np.linalg.norm(delta_wo))
             if wo_n > max_ball:
                 delta_wo = delta_wo * (max_ball / wo_n)
@@ -2986,6 +3015,20 @@ class BigBabyTalkKinderaEngine:
                 code_ban_ids = np.asarray(ban_list, dtype=np.int64)
                 self._cached_code_ban_ids = code_ban_ids
 
+            prem_stop_arr = getattr(self, "_cached_premature_stop_arr", None)
+            if prem_stop_arr is None:
+                v_sz_s = int(params["out0.Wo"].shape[0]) if "out0.Wo" in params else 4096
+                ps_list: List[int] = []
+                for tid_s in range(v_sz_s):
+                    try:
+                        ds = tok.decode([tid_s])
+                    except Exception:
+                        continue
+                    if ("\n" in ds or '"' in ds) and not re.search(r"[A-Za-z0-9]", ds):
+                        ps_list.append(tid_s)
+                prem_stop_arr = np.asarray(ps_list, dtype=np.int64)
+                self._cached_premature_stop_arr = prem_stop_arr
+
             eff_temp = float(temperature) if (is_echo_or_extract or temperature <= 1e-4 or override_t is None) else float(override_t)
             temps = (
                 [max(0.32, eff_temp * 0.78), eff_temp, min(1.25, eff_temp * 1.22)]
@@ -2997,6 +3040,7 @@ class BigBabyTalkKinderaEngine:
             best_score = -1e9
             best_pieces: List[str] = []
             best_gen_ids: List[int] = []
+            best_has_words = False
 
             for cand_temp in temps:
                 dec.pos = prefill_pos
@@ -3006,6 +3050,7 @@ class BigBabyTalkKinderaEngine:
                 gen_ids: List[int] = []
                 pieces: List[str] = []
                 first_piece = True
+                has_spoken_alnum = False
                 logprob_sum = 0.0
                 sent_endings = 0
 
@@ -3015,6 +3060,9 @@ class BigBabyTalkKinderaEngine:
                     lg = np.asarray(logits, dtype=np.float64).copy()
                     if not allow_code_gen and code_ban_ids.size > 0:
                         lg[code_ban_ids] -= 11.0
+                    # Anti-silence pre-speech guard: strongly inhibit premature quote/newline stop tokens until >=1 word character is emitted!
+                    if not has_spoken_alnum and prem_stop_arr.size > 0:
+                        lg[prem_stop_arr] -= 6.5
                     if eff_rep_penalty > 1.0 and seen:
                         recent = seen[-32:]
                         for tid in set(recent):
@@ -3059,6 +3107,8 @@ class BigBabyTalkKinderaEngine:
                         break
                     if piece:
                         pieces.append(piece)
+                        if not has_spoken_alnum and re.search(r"[A-Za-z0-9]", piece):
+                            has_spoken_alnum = True
                         if any(ch in piece for ch in (".", "!", "?")):
                             sent_endings += sum(piece.count(ch) for ch in (".", "!", "?"))
                             if (is_echo_or_extract and sent_endings >= 1) or (is_open_chat and sent_endings >= 2):
@@ -3084,7 +3134,8 @@ class BigBabyTalkKinderaEngine:
                     )
                     else 0.0
                 )
-                len_pen = 0.8 if len(cand_txt) < 6 else 0.0
+                cand_has_words = bool(re.search(r"[A-Za-z0-9]", cand_txt))
+                len_pen = 22.0 if not cand_has_words else (0.8 if len(cand_txt) < 6 else 0.0)
                 cross_turn_rep_pen = 0.0
                 if prior_asst_texts and low_c:
                     import difflib as _dl
@@ -3101,16 +3152,21 @@ class BigBabyTalkKinderaEngine:
                     else 0.0
                 )
                 score = mean_lp + sim_bonus + dyadic_bonus - storybook_pen - len_pen - cross_turn_rep_pen - code_drift_pen
-                if score > best_score or not best_pieces:
+                if (cand_has_words and not best_has_words) or (cand_has_words == best_has_words and (score > best_score or not best_gen_ids)):
                     best_score = score
                     best_pieces = pieces
                     best_gen_ids = gen_ids
+                    best_has_words = cand_has_words
 
             out_text_joined = "".join(best_pieces)
-            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")) and out_text_joined.strip():
-                # Update live activation & attention maps WITH Lily's newly generated utterance so Scanner moves on output too!
+            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily", "a2-80m")):
+                # Update live activation & attention maps so `_last_nf` always matches the exact context!
                 tail_lines = prompt_str.strip().split("\n")[-2:]
-                live_turn_full = ("\n".join(tail_lines) + out_text_joined + '"').strip()
+                live_turn_full = (
+                    ("\n".join(tail_lines) + out_text_joined + '"').strip()
+                    if out_text_joined.strip()
+                    else ("\n".join(tail_lines) or prompt_str)
+                )
                 self._capture_probe_unlocked(live_turn_full)
                 self._last_probe_ts = time.time()
 
