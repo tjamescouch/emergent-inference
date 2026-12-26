@@ -165,7 +165,7 @@ def _format_kindera_messages_with_eviction(
         pending_user = "Hello."
         pending_verb = "said"
 
-    lead_cue = '"' if len(turns) == 0 else 'Lily said, "'
+    lead_cue = '"'
     cur = f'"{pending_user}" {pending_verb} {speaker_name}.\n{lead_cue}'
     budget = max(32, int(context_limit) - int(reserve_new_tokens) - 4)
     used = len(encode_fn(cur))
@@ -176,7 +176,7 @@ def _format_kindera_messages_with_eviction(
     for rev_i, (pu, pv, pk, is_distillable) in enumerate(reversed(turns)):
         orig_idx = n_hist - 1 - rev_i
         pk_txt = pk or "Okay."
-        lily_turn = f'"{pk_txt}" said Lily.\n' if orig_idx == 0 else f'Lily said, "{pk_txt}"\n'
+        lily_turn = f'"{pk_txt}" said Lily.\n'
         seg = f'"{pu}" {pv} {speaker_name}.\n{lily_turn}'
         if not overflowed:
             sl = len(encode_fn(seg))
@@ -611,9 +611,21 @@ class BigBabyTalkKinderaEngine:
                     t_name = z_key[3:] if z_key.startswith("p::") else z_key
                     if t_name not in self.pg.params:
                         continue
-                    if t_name not in ("out0.Wo", self._w2_key) and t_name not in self._edit_anchors:
+                    loaded_arr = np.asarray(z[z_key], dtype=np.float32)
+                    # Trust-region norm clamp (<=0.20) on restored online game deltas so 500+ zipped Arena games never overwrite broad Theory of Mind & open conversation!
+                    if t_name == "out0.Wo":
+                        diff = loaded_arr - self._anchor_wo
+                        dn = float(np.linalg.norm(diff))
+                        if dn > 0.20:
+                            loaded_arr = self._anchor_wo + diff * np.float32(0.20 / dn)
+                    elif t_name == self._w2_key:
+                        diff = loaded_arr - self._anchor_w2
+                        dn = float(np.linalg.norm(diff))
+                        if dn > 0.24:
+                            loaded_arr = self._anchor_w2 + diff * np.float32(0.24 / dn)
+                    elif t_name not in self._edit_anchors:
                         self._edit_anchors[t_name] = np.array(self.pg.params[t_name], dtype=np.float32, copy=True)
-                    self.pg.params[t_name] = np.asarray(z[z_key], dtype=np.float32)
+                    self.pg.params[t_name] = loaded_arr
             self._update_count = max(int(self._update_count), int(meta.get("update_count", 0)))
         except Exception:
             pass
@@ -1352,8 +1364,162 @@ class BigBabyTalkKinderaEngine:
             "impact_metrics": impact_metrics,
             "rl_eval": self._rl_eval_snapshot_unlocked(),
             "top_tokens": top_tokens,
+            "motor_readout": self._predict_motor_unlocked(),
             "timestamp_ms": int(time.time() * 1000),
         }
+
+    _MOTOR_GESTURE_KEYS = (
+        "hold_still",
+        "raise_right_hand",
+        "raise_left_hand",
+        "raise_both_arms",
+        "wave_right_hand",
+        "hands_down",
+        "nod_yes",
+        "shake_no",
+        "bow_head",
+        "tilt_head_left",
+        "tilt_head_right",
+        "smile_happy",
+        "look_surprised",
+        "close_eyes",
+    )
+
+    def _ensure_motor_head_unlocked(self) -> np.ndarray:
+        dm = int(self.pg.spec.DM)
+        v_sz = int(self.pg.spec.V)
+        m_cnt = len(self._MOTOR_GESTURE_KEYS)
+        cur = self.pg.params.get("motor0.Wm")
+        if cur is not None and tuple(cur.shape) == (m_cnt, dm):
+            return cur
+        em = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
+        wo = np.asarray(self.pg.params["out0.Wo"], dtype=np.float32)
+        tok = self.pg.tokenizer
+
+        def _word_vec(word: str) -> np.ndarray:
+            acc = np.zeros((dm,), dtype=np.float32)
+            cnt = 0
+            for v_str in (f" {word}", f" {word.capitalize()}", word):
+                ids = tok.encode(v_str)
+                if not ids:
+                    continue
+                for tid_raw in ids:
+                    tid = int(tid_raw) % v_sz
+                    e_v = em[tid]
+                    w_v = wo[tid]
+                    e_n = e_v / max(1e-8, float(np.linalg.norm(e_v)))
+                    w_n = w_v / max(1e-8, float(np.linalg.norm(w_v)))
+                    acc += 0.65 * e_n + 0.35 * w_n
+                    cnt += 1
+            return acc / max(1, cnt)
+
+        lex = {
+            "hold_still": (["still", "wait", "calm", "quiet", "rest", "freeze"], ["raise", "wave", "nod", "shake", "bow"]),
+            "raise_right_hand": (["right", "right", "right", "hand", "raise", "lift"], ["left", "both", "down", "still"]),
+            "raise_left_hand": (["left", "left", "left", "hand", "raise", "lift"], ["right", "both", "down", "still"]),
+            "raise_both_arms": (["both", "both", "arms", "arms", "hands", "high", "hooray", "sky"], ["down", "still"]),
+            "wave_right_hand": (["wave", "wave", "waving", "hello", "hi", "goodbye", "greet"], ["still", "down"]),
+            "hands_down": (["down", "down", "sides", "lower", "drop", "relax"], ["raise", "high", "up", "wave"]),
+            "nod_yes": (["nod", "nod", "nodding", "yes", "yes", "agree", "sure"], ["no", "shake", "never"]),
+            "shake_no": (["shake", "shake", "shaking", "no", "no", "never", "nope"], ["yes", "nod", "agree"]),
+            "bow_head": (["bow", "bow", "bowed", "bowing", "thank", "thanks", "welcome"], ["high", "up"]),
+            "tilt_head_left": (["tilt", "tilted", "curious", "wonder", "hmm", "left"], ["right", "bow"]),
+            "tilt_head_right": (["tilt", "tilted", "question", "why", "how", "think", "right"], ["left", "bow"]),
+            "smile_happy": (["smile", "smiled", "smiling", "happy", "glad", "joy", "laugh"], ["sad", "angry"]),
+            "look_surprised": (["surprised", "surprise", "wow", "whoa", "gasp", "amazing", "oh"], ["calm", "sleep"]),
+            "close_eyes": (["close", "closed", "eyes", "eyes", "sleep", "blink", "dream"], ["open", "wide"]),
+        }
+        rows = np.zeros((m_cnt, dm), dtype=np.float32)
+        for idx, k_g in enumerate(self._MOTOR_GESTURE_KEYS):
+            pos_w, neg_w = lex[k_g]
+            r_v = sum((_word_vec(w) for w in pos_w), np.zeros((dm,), dtype=np.float32)) / max(1, len(pos_w))
+            if neg_w:
+                r_v -= 0.38 * (sum((_word_vec(w) for w in neg_w), np.zeros((dm,), dtype=np.float32)) / len(neg_w))
+            rows[idx] = r_v
+        rows -= np.mean(rows, axis=0, keepdims=True)
+        for idx, k_g in enumerate(self._MOTOR_GESTURE_KEYS):
+            scale = 3.2 if k_g == "hold_still" else 5.4
+            rows[idx] = rows[idx] * (scale / max(1e-6, float(np.linalg.norm(rows[idx]))))
+        wm = np.ascontiguousarray(rows, dtype=np.float32)
+        self.pg.params["motor0.Wm"] = wm
+        return wm
+
+    def _premotor_feature_unlocked(self, cue_text: str = "") -> Tuple[np.ndarray, List[int]]:
+        nl = max(1, int(self.pg.spec.NL))
+        dm = int(self.pg.spec.DM)
+        v_sz = int(self.pg.spec.V)
+        l_early = min(nl - 1, max(0, int((nl - 1) * 0.22)))
+        l_mid = min(nl - 1, max(l_early, int((nl - 1) * 0.50)))
+        l_late = nl - 1
+
+        def _ln(v: np.ndarray) -> np.ndarray:
+            c = v - float(np.mean(v))
+            return (c / math.sqrt(float(np.mean(c * c)) + 1e-5)).astype(np.float32)
+
+        em = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
+        acc = np.zeros((dm,), dtype=np.float32)
+        if cue_text and cue_text.strip():
+            ids = self.pg.tokenizer.encode(" " + cue_text.strip())[-24:]
+            if ids:
+                t_len = len(ids)
+                w_rec = np.linspace(0.65, 1.35, t_len, dtype=np.float32)[:, None]
+                h_emb = np.sum(em[np.asarray(ids, dtype=np.int64) % v_sz] * w_rec, axis=0)
+                acc += 0.52 * _ln(h_emb)
+        act_bufs = getattr(self, "_live_act_buffers", None) or {}
+        t_act = max(1, int(getattr(self, "_live_act_tokens", 1)))
+        for w_l, b_k in ((0.24, f"act{l_early}.resid"), (0.14, f"act{l_mid}.resid"), (0.10, f"act{l_late}.resid")):
+            arr = act_bufs.get(b_k)
+            if arr is not None and arr.shape[0] >= t_act:
+                sl = np.asarray(arr[:t_act], dtype=np.float32)
+                acc += w_l * _ln(np.mean(sl, axis=0))
+        if float(np.linalg.norm(acc)) < 1e-6 and self._last_nf is not None:
+            acc = np.asarray(self._last_nf, dtype=np.float32)
+        return _ln(acc), [l_early, l_mid, l_late]
+
+    def _predict_motor_unlocked(self, cue_text: str = "") -> Dict[str, Any]:
+        wm = self._ensure_motor_head_unlocked()
+        nf, layers_tr = self._premotor_feature_unlocked(cue_text)
+        lg = wm @ nf
+        lg[0] += 0.42
+        mx = float(np.max(lg))
+        probs = np.exp(lg - mx)
+        probs /= max(1e-12, float(np.sum(probs)))
+        order = np.argsort(-probs)
+        best = int(order[0])
+        return {
+            "index": best,
+            "gesture": self._MOTOR_GESTURE_KEYS[best],
+            "prob": round(float(probs[best]), 4),
+            "layers": layers_tr,
+            "top3": [
+                {"gesture": self._MOTOR_GESTURE_KEYS[int(i)], "prob": round(float(probs[int(i)]), 4)}
+                for i in order[:3]
+            ],
+        }
+
+    def step_motor_pathway(self, cue_text: str = "", target_gesture: str = "", reward: float = 2.5, lr: float = 0.14) -> Dict[str, Any]:
+        with self._lock:
+            wm = self._ensure_motor_head_unlocked()
+            nf, _ = self._premotor_feature_unlocked(cue_text or target_gesture)
+            trained = False
+            if target_gesture and target_gesture in self._MOTOR_GESTURE_KEYS:
+                tgt_idx = self._MOTOR_GESTURE_KEYS.index(target_gesture)
+                lg = wm @ nf
+                lg[0] += 0.42
+                probs = np.exp(lg - float(np.max(lg)))
+                probs /= max(1e-12, float(np.sum(probs)))
+                sign = 1.0 if reward >= 0 else -0.65
+                step_sc = float(lr) * sign * min(2.8, max(0.35, abs(float(reward)) / 3.0))
+                one_hot = np.zeros_like(probs)
+                one_hot[tgt_idx] = 1.0
+                grad = ((one_hot - probs) * step_sc).astype(np.float32)
+                wm += grad[:, None] * nf[None, :]
+                self._static_tensor_stats.pop("motor0.Wm", None)
+                trained = True
+            mr = self._predict_motor_unlocked(cue_text or target_gesture)
+            if self._last_mech:
+                self._last_mech["motor_readout"] = mr
+            return {"ok": True, "trained": trained, "motor_readout": mr}
 
     def hot_swap_checkpoint(self, npz_path_str: str) -> Dict[str, Any]:
         """Zero-downtime off-lock checkpoint staging + <2 ms atomic pointer swap!
@@ -2399,6 +2565,683 @@ class BigBabyTalkKinderaEngine:
                 "update_count": int(self._update_count),
             }
 
+    def apply_weight_filter(
+        self,
+        name: str = "",
+        *,
+        filter_kind: str = "contrast",
+        strength: float = 0.45,
+        radius: int = 2,
+        scope: str = "tensor",
+        preserve_norm: bool = True,
+    ) -> Dict[str, Any]:
+        """Apply Sharpen (`strength > 0`) or Dull (`strength < 0`) mathematical filters to live weight tensors."""
+        with self._lock:
+            s = max(-1.0, min(1.0, float(strength)))
+            f_kind = str(filter_kind or "contrast").strip().lower()
+            sc = str(scope or "tensor").strip().lower()
+            params = self.pg.params
+            nl = int(self.pg.spec.NL)
+
+            if sc == "all_ffn":
+                target_keys = [k for k in sorted(params) if re.match(r"^ffn\d+\.(W1|W2)$", k)]
+            elif sc == "all_attn":
+                target_keys = [k for k in sorted(params) if re.match(r"^attn\d+\.(Wq|Wk|Wv|Wo)$", k)]
+            elif sc == "layer":
+                _, _, lyr = self._classify_tensor_name(name, nl)
+                b = lyr if lyr >= 0 else (nl - 1)
+                target_keys = [k for k in sorted(params) if k.startswith(f"attn{b}.") or k.startswith(f"ffn{b}.W")]
+            elif name in params:
+                target_keys = [name]
+            else:
+                return {"ok": False, "error": f"Select an editable parameter tensor (got {name or 'none'})"}
+
+            if not target_keys or abs(s) < 1e-6:
+                return {"ok": True, "filtered_tensors": [], "update_count": int(self._update_count)}
+
+            def _moments(arr: np.ndarray) -> Tuple[float, float, float]:
+                flat = arr.astype(np.float64, copy=False).ravel()
+                n = max(1, flat.size)
+                sq = float(np.dot(flat, flat))
+                rms = math.sqrt(sq / n)
+                fourth = float(np.sum(np.square(np.square(flat))))
+                kurt = (fourth / n) / max(1e-24, (sq / n) ** 2)
+                near_z = float(np.mean(np.abs(flat) < max(1e-8, rms * 0.15)) * 100.0)
+                return math.sqrt(sq), kurt, near_z
+
+            def _filter_2d(mat: np.ndarray) -> np.ndarray:
+                m = np.asarray(mat, dtype=np.float32)
+                if f_kind == "contrast":
+                    mx = max(1e-8, float(np.max(np.abs(m))))
+                    gamma = math.exp(1.35 * s)
+                    return (np.sign(m) * mx * np.power(np.abs(m) / mx, gamma)).astype(np.float32)
+                if f_kind == "threshold":
+                    rms = max(1e-8, float(np.sqrt(np.mean(np.square(m, dtype=np.float64)))))
+                    if s > 0:
+                        tau = float(s * 1.25 * rms)
+                        return (np.sign(m) * np.maximum(0.0, np.abs(m) - tau)).astype(np.float32)
+                    lift = float(abs(s) * 0.45 * rms)
+                    return (np.sign(m) * (np.abs(m) + lift) / (1.0 + abs(s) * 0.65)).astype(np.float32)
+                if f_kind == "invert":
+                    blend = float(abs(s))
+                    return ((1.0 - 2.0 * blend) * m).astype(np.float32)
+                if f_kind == "exposure":
+                    rms = max(1e-6, float(np.sqrt(np.mean(np.square(m, dtype=np.float64)))))
+                    clip = 3.2 * rms
+                    ev = float(2.0 ** (1.85 * s))
+                    return (clip * np.tanh((m * ev) / clip)).astype(np.float32)
+                if f_kind == "posterize":
+                    rms = max(1e-6, float(np.sqrt(np.mean(np.square(m, dtype=np.float64)))))
+                    span = 3.0 * rms
+                    levels = max(2, int(round(18.0 - 16.0 * abs(s))))
+                    half = max(1.0, (levels - 1) * 0.5)
+                    norm = np.clip(m / span, -1.0, 1.0)
+                    return (np.round(norm * half) / half * span).astype(np.float32)
+                if f_kind in ("edge_sobel", "edge_laplacian", "emboss", "median_denoise"):
+                    blend = float(abs(s))
+                    p = np.pad(m, ((1, 1), (1, 1)), mode="edge")
+                    r_sz, c_sz = m.shape
+                    nw, n0, ne = p[0:r_sz, 0:c_sz], p[0:r_sz, 1:c_sz+1], p[0:r_sz, 2:c_sz+2]
+                    w0, cc, e0 = p[1:r_sz+1, 0:c_sz], m, p[1:r_sz+1, 2:c_sz+2]
+                    sw, s0, se = p[2:r_sz+2, 0:c_sz], p[2:r_sz+2, 1:c_sz+1], p[2:r_sz+2, 2:c_sz+2]
+                    if f_kind == "edge_sobel":
+                        gx = (ne + 2.0 * e0 + se) - (nw + 2.0 * w0 + sw)
+                        gy = (sw + 2.0 * s0 + se) - (nw + 2.0 * n0 + ne)
+                        mag = 0.25 * np.hypot(gx, gy)
+                        sgn = np.where(cc >= 0, 1.0, -1.0) * (1.0 if s >= 0 else -1.0)
+                        return ((1.0 - blend) * cc + blend * (sgn * mag)).astype(np.float32)
+                    if f_kind == "edge_laplacian":
+                        lap = 4.0 * cc - n0 - s0 - w0 - e0
+                        return (((1.0 - blend) * cc + blend * lap) if s >= 0 else (cc - 0.22 * blend * lap)).astype(np.float32)
+                    if f_kind == "emboss":
+                        d_mul = 1.0 if s >= 0 else -1.0
+                        emb = 0.5 * d_mul * (-2.0 * nw - n0 - w0 + cc + e0 + s0 + 2.0 * se)
+                        return ((1.0 - blend) * cc + blend * emb).astype(np.float32)
+                    med = np.median(np.stack([nw, n0, ne, w0, cc, e0, sw, s0, se], axis=0), axis=0)
+                    return (((1.0 - blend) * cc + blend * med) if s >= 0 else (cc + blend * (cc - med))).astype(np.float32)
+                if f_kind == "spectral" and m.ndim == 2 and min(m.shape) >= 2:
+                    u = np.sin(np.arange(1, m.shape[1] + 1, dtype=np.float32) * 7.13)
+                    sigma_sq = 1.0
+                    for _ in range(5):
+                        u = u / max(1e-12, float(np.linalg.norm(u)))
+                        wu = m @ u
+                        u = m.T @ wu
+                        sigma_sq = max(1e-12, float(np.linalg.norm(u)))
+                    alpha = float(s * 1.45 if s > 0 else s * 0.78) / sigma_sq
+                    if m.shape[0] <= m.shape[1]:
+                        gram = m @ m.T
+                        return (m + alpha * (gram @ m)).astype(np.float32)
+                    gram = m.T @ m
+                    return (m + alpha * (m @ gram)).astype(np.float32)
+                rad = max(1, min(8, int(radius)))
+                sig = max(0.65, rad * 0.65)
+                xs = np.arange(-rad, rad + 1, dtype=np.float32)
+                ker = np.exp(-(xs * xs) / (2.0 * sig * sig)).astype(np.float32)
+                ker /= float(np.sum(ker))
+                padded_c = np.pad(m, ((0, 0), (rad, rad)), mode="edge")
+                tmp = sum(ker[i] * padded_c[:, i : i + m.shape[1]] for i in range(ker.size))
+                if m.shape[0] > 1:
+                    padded_r = np.pad(tmp, ((rad, rad), (0, 0)), mode="edge")
+                    blurred = sum(ker[i] * padded_r[i : i + m.shape[0], :] for i in range(ker.size))
+                else:
+                    blurred = tmp
+                if s < 0:
+                    b_w = abs(s)
+                    return ((1.0 - b_w) * m + b_w * blurred).astype(np.float32)
+                return (m + float(s * 1.85) * (m - blurred)).astype(np.float32)
+
+            primary_metrics: Dict[str, Any] | None = None
+            total_dsq = 0.0
+            for k in target_keys:
+                raw = self._ensure_editable_param_unlocked(k)
+                frob0, kurt0, sp0 = _moments(raw)
+                if raw.ndim == 3:
+                    for h_i in range(raw.shape[0]):
+                        sub = raw[h_i]
+                        fb0 = float(np.linalg.norm(sub))
+                        fil = _filter_2d(sub)
+                        if preserve_norm:
+                            fb1 = float(np.linalg.norm(fil))
+                            if fb0 > 1e-12 and fb1 > 1e-12:
+                                fil = (fil * (fb0 / fb1)).astype(np.float32)
+                        raw[h_i] = fil
+                else:
+                    m2 = raw.reshape(1, -1) if raw.ndim == 1 else raw
+                    fil = _filter_2d(m2).reshape(raw.shape)
+                    if preserve_norm:
+                        fb1 = float(np.linalg.norm(fil))
+                        if frob0 > 1e-12 and fb1 > 1e-12:
+                            fil = (fil * (frob0 / fb1)).astype(np.float32)
+                    raw[...] = fil
+
+                frob1, kurt1, sp1 = _moments(raw)
+                anc = self._anchor_wo if k == "out0.Wo" else (self._anchor_w2 if k == self._w2_key else self._edit_anchors[k])
+                diff = raw - anc
+                total_dsq += float(np.dot(diff.ravel(), diff.ravel()))
+                cos_anc = float(np.dot(raw.ravel(), anc.ravel()) / max(1e-12, frob1 * float(np.linalg.norm(anc))))
+                if k == name or primary_metrics is None:
+                    primary_metrics = {
+                        "tensor": k,
+                        "frob_before": round(frob0, 5),
+                        "frob_after": round(frob1, 5),
+                        "kurtosis_before": round(kurt0, 3),
+                        "kurtosis_after": round(kurt1, 3),
+                        "sparsity_before_pct": round(sp0, 2),
+                        "sparsity_after_pct": round(sp1, 2),
+                        "cosine_to_anchor": round(cos_anc, 5),
+                    }
+
+            self._update_count += 1
+            self._last_reward = float(s)
+            self._last_action_text = f"Filter {f_kind} ({s:+.2f})"
+            self._capture_probe_unlocked('"Hello!" said James.\n"')
+            return {
+                "ok": True,
+                "filter": f_kind,
+                "strength": s,
+                "scope": sc,
+                "preserve_norm": bool(preserve_norm),
+                "filtered_tensors": target_keys,
+                "update_count": int(self._update_count),
+                "delta_norm": round(math.sqrt(total_dsq), 6),
+                "metrics": primary_metrics,
+            }
+
+    def extract_sparse_subnetwork(self, name: str, r: int = 0, c: int = 0, min_sigma: float = 2.0) -> Dict[str, Any]:
+        """Decode cross-layer BPE input/output tokens and downstream projections above threshold around clicked weight."""
+        with self._lock:
+            params = self.pg.params
+            em = params.get("embed0.Em")
+            wo = params.get("out0.Wo")
+            raw = params.get(name)
+            if raw is None or em is None or wo is None:
+                return {"ok": False, "error": f"Select a parameter tensor (got {name or 'none'})"}
+            m2 = raw.reshape(raw.shape[0] * raw.shape[1], raw.shape[2]) if raw.ndim == 3 else (raw.reshape(1, -1) if raw.ndim == 1 else raw)
+            rows, cols = int(m2.shape[0]), int(m2.shape[1])
+            rr = max(0, min(rows - 1, int(r)))
+            cc = max(0, min(cols - 1, int(c)))
+            sig = max(0.4, min(6.0, float(min_sigma)))
+            v_sz, dm = int(em.shape[0]), int(em.shape[1])
+            tok = self.pg.tokenizer
+
+            def _top_tokens(mat_v_dm: np.ndarray, ch: int, k: int = 6) -> List[Dict[str, Any]]:
+                if ch < 0 or ch >= dm:
+                    return []
+                col = np.asarray(mat_v_dm[:, ch], dtype=np.float32)
+                std = float(np.sqrt(np.mean(np.square(col, dtype=np.float64)))) or 1e-6
+                tau = min(sig, 2.2) * std
+                idx = np.where(np.abs(col) >= tau)[0]
+                if idx.size == 0:
+                    idx = np.argsort(np.abs(col))[-k:]
+                order = idx[np.argsort(-np.abs(col[idx]))][: k * 2]
+                out_list: List[Dict[str, Any]] = []
+                for tid in order:
+                    txt = tok.decode([int(tid)]).replace("\n", "↵").strip()
+                    if txt:
+                        val = float(col[int(tid)])
+                        out_list.append({"tokenId": int(tid), "token": txt, "weight": round(val, 5), "z": round(val / std, 2)})
+                        if len(out_list) >= k:
+                            break
+                return out_list
+
+            in_dm = cc if cols == dm else (rr if rows == dm else (cc % dm))
+            in_tokens = _top_tokens(em, in_dm, 6)
+            out_dm = rr if rows == dm else in_dm
+            next_edges: List[Dict[str, Any]] = []
+            m_w1 = re.match(r"^ffn(\d+)\.W1$", name)
+            if m_w1:
+                b = int(m_w1.group(1))
+                w2 = params.get(f"ffn{b}.W2")
+                if w2 is not None and rr < w2.shape[1]:
+                    col2 = np.asarray(w2[:, rr], dtype=np.float32)
+                    std2 = float(np.sqrt(np.mean(np.square(col2, dtype=np.float64)))) or 1e-6
+                    tau2 = min(sig, 2.0) * std2
+                    idx2 = np.where(np.abs(col2) >= tau2)[0]
+                    if idx2.size == 0:
+                        idx2 = np.argsort(np.abs(col2))[-6:]
+                    order2 = idx2[np.argsort(-np.abs(col2[idx2]))][:6]
+                    for d_ch in order2:
+                        val2 = float(col2[int(d_ch)])
+                        next_edges.append({"tensor": f"ffn{b}.W2", "outChannel": int(d_ch), "inNeuron": rr, "weight": round(val2, 5), "z": round(val2 / std2, 2)})
+                    if next_edges:
+                        out_dm = int(next_edges[0]["outChannel"])
+            out_tokens = _top_tokens(wo, out_dm, 6)
+            return {
+                "ok": True,
+                "tensor": name,
+                "anchor": {"r": rr, "c": cc, "weight": round(float(m2[rr, cc]), 6)},
+                "inChannel": in_dm,
+                "outChannel": out_dm,
+                "inputTokens": in_tokens,
+                "nextLayerEdges": next_edges,
+                "outputTokens": out_tokens,
+            }
+
+    def _trace_concept_forward_unlocked(self, raw_text: str) -> Dict[str, Any]:
+        """Run exact NL-layer causal trace on `raw_text`, returning per-layer FFN neuron scores, head focus, `nf`, and `logits`."""
+        params = self.pg.params
+        tok = self.pg.tokenizer
+        clean = " ".join(str(raw_text or "").replace('"', "'").split()).strip() or "Hello"
+        prefix = '"'
+        suffix = '" said Sam.\n"'
+        full_prompt = f"{prefix}{clean}{suffix}"
+        pref_len = len(tok.encode(prefix))
+        suf_len = len(tok.encode(suffix))
+        all_ids = list(tok.encode(full_prompt))
+        L = int(self.pg.spec.L)
+        max_seq = min(96, max(16, L - 4))
+        ids_list = all_ids[-max_seq:]
+        ids = np.asarray(ids_list if ids_list else [0], dtype=np.int64)
+        T = int(ids.shape[0])
+        trim_drop = max(0, len(all_ids) - T)
+        span_start = max(0, min(T - 1, pref_len - trim_drop))
+        span_end = max(span_start + 1, min(T, T - max(0, suf_len - 1)))
+
+        nl = int(self.pg.spec.NL)
+        Em = np.asarray(params["embed0.Em"], dtype=np.float32)
+        P = np.asarray(params["posenc0.P"], dtype=np.float32)
+        dm = int(Em.shape[1])
+        nh, dk, _ = params["attn0.Wq"].shape
+        hd = int(nh * dk)
+        inv_sqrt_dk = np.float32(1.0 / (dk ** 0.5))
+
+        h = Em[ids] + P[:T]
+        future = np.triu(np.ones((T, T), dtype=bool), 1)[None, :, :]
+        span_mask = np.zeros((T,), dtype=bool)
+        span_mask[span_start:span_end] = True
+        span_mask[-1] = True
+        span_idx = np.where(span_mask)[0]
+
+        ffn_scores_by_layer: List[np.ndarray] = []
+        ffn_peak_pos_by_layer: List[np.ndarray] = []
+        head_peaks_by_layer: List[List[Dict[str, Any]]] = []
+
+        for b in range(nl):
+            n1 = _layernorm_np(h)
+            Wq = np.asarray(params[f"attn{b}.Wq"], dtype=np.float32).reshape(hd, dm)
+            Wk = np.asarray(params[f"attn{b}.Wk"], dtype=np.float32).reshape(hd, dm)
+            Wv = np.asarray(params[f"attn{b}.Wv"], dtype=np.float32).reshape(hd, dm)
+            Wo = np.asarray(params[f"attn{b}.Wo"], dtype=np.float32).transpose(1, 0, 2).reshape(dm, hd)
+
+            q = (n1 @ Wq.T).reshape(T, nh, dk).transpose(1, 0, 2)
+            k = (n1 @ Wk.T).reshape(T, nh, dk).transpose(1, 0, 2)
+            v = (n1 @ Wv.T).reshape(T, nh, dk).transpose(1, 0, 2)
+            scores = ((q @ k.transpose(0, 2, 1)) - np.float32(1e9) * future) * inv_sqrt_dk
+            mx = np.max(scores, axis=-1, keepdims=True)
+            ex = np.exp(scores - mx)
+            probs = ex / np.sum(ex, axis=-1, keepdims=True)
+
+            last_span_probs = probs[:, -1, span_start:span_end]
+            heads_info: List[Dict[str, Any]] = []
+            for h_i in range(nh):
+                sub_p = last_span_probs[h_i]
+                rel_j = int(np.argmax(sub_p)) if sub_p.size > 0 else 0
+                heads_info.append({
+                    "head": int(h_i),
+                    "focus": float(sub_p[rel_j]) if sub_p.size > 0 else 0.0,
+                    "targetPos": int(span_start + rel_j),
+                })
+            head_peaks_by_layer.append(heads_info)
+
+            att = (probs @ v).transpose(1, 0, 2).reshape(T, hd)
+            h = h + att @ Wo.T
+
+            n2 = _layernorm_np(h)
+            W1 = np.asarray(params[f"ffn{b}.W1"], dtype=np.float32)
+            b1 = np.asarray(params[f"ffn{b}.b1"], dtype=np.float32)
+            W2 = np.asarray(params[f"ffn{b}.W2"], dtype=np.float32)
+            b2 = np.asarray(params[f"ffn{b}.b2"], dtype=np.float32)
+            act = np.maximum(n2 @ W1.T + b1, np.float32(0.0))
+            act_span = act[span_idx]
+            max_act = np.max(act_span, axis=0)
+            mean_act = np.mean(act_span, axis=0)
+            peak_rel = np.argmax(act_span, axis=0)
+            peak_pos = span_idx[peak_rel]
+            ffn_scores_by_layer.append((0.65 * max_act + 0.35 * mean_act).astype(np.float32))
+            ffn_peak_pos_by_layer.append(peak_pos.astype(np.int32))
+            h = h + act @ W2.T + b2
+
+        nf = _layernorm_np(h[-1:]).astype(np.float32)[0]
+        Wo_out = np.asarray(params["out0.Wo"], dtype=np.float32)
+        logits = Wo_out @ nf
+        token_pieces = [
+            {
+                "pos": idx,
+                "id": int(tid),
+                "text": tok.decode([int(tid)]).replace("\n", "↵"),
+                "inConceptSpan": bool(span_start <= idx < span_end),
+            }
+            for idx, tid in enumerate(ids.tolist())
+        ]
+        return {
+            "cleanPrompt": clean,
+            "fullPrompt": full_prompt,
+            "ids": ids,
+            "tokenPieces": token_pieces,
+            "spanStart": span_start,
+            "spanEnd": span_end,
+            "ffnScores": ffn_scores_by_layer,
+            "ffnPeakPos": ffn_peak_pos_by_layer,
+            "headPeaks": head_peaks_by_layer,
+            "nf": nf,
+            "logits": logits,
+        }
+
+    def _logit_lens_words_for_ffn_neuron_unlocked(self, layer_idx: int, neuron_idx: int, top_k: int = 4) -> List[str]:
+        params = self.pg.params
+        w2 = params.get(f"ffn{layer_idx}.W2")
+        wo = params.get("out0.Wo")
+        if w2 is None or wo is None or neuron_idx < 0 or neuron_idx >= w2.shape[1]:
+            return []
+        col = np.asarray(w2[:, neuron_idx], dtype=np.float32)
+        nrm = float(np.linalg.norm(col))
+        if nrm < 1e-9:
+            return []
+        proj = np.asarray(wo, dtype=np.float32) @ (col / nrm)
+        top_ids = np.argsort(-proj)[: max(64, top_k * 16)]
+        tok = self.pg.tokenizer
+        seen = set()
+        words: List[str] = []
+        for tid in top_ids:
+            raw_dec = tok.decode([int(tid)]).replace("\n", " ")
+            is_word_start = raw_dec.startswith(" ") or bool(re.match(r"^[A-Z][A-Za-z]{1,}$", raw_dec))
+            txt = raw_dec.strip()
+            if not is_word_start or not re.match(r"^[A-Za-z]{2,}$", txt):
+                continue
+            low = txt.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            words.append(txt)
+            if len(words) >= top_k:
+                break
+        return words
+
+    def probe_concept_activations(
+        self,
+        prompt: str = "The golden dragon guarded a glowing lantern by the sea.",
+        *,
+        baseline_prompt: str = "The thing was there today.",
+        threshold_sigma: float = 2.5,
+        contrastive: bool = True,
+        max_per_layer: int = 24,
+        include_internal: bool = False,
+    ) -> Dict[str, Any]:
+        """Thresholded Concept Activation Probe (`z >= threshold_sigma`) across all NL layers, FFN units, heads, and Logit Lens."""
+        with self._lock:
+            nl = int(self.pg.spec.NL)
+            em = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
+            v_sz, dm = int(em.shape[0]), int(em.shape[1])
+            dh = int(self.pg.params["ffn0.W1"].shape[0])
+            tau = float(np.clip(float(threshold_sigma or 2.5), 0.8, 5.0))
+            cap_l = int(np.clip(int(max_per_layer or 24), 4, 96))
+
+            tr_c = self._trace_concept_forward_unlocked(prompt)
+            tr_b = self._trace_concept_forward_unlocked(baseline_prompt or "The thing was there today.") if contrastive else None
+
+            # Refresh live CT activation slices (`act*.ffn`, `act*.resid`, `act*.attn`, `act.logits`) to the probed concept!
+            self._capture_probe_unlocked(tr_c["fullPrompt"])
+
+            active_neuron_count = 0
+            peak_layer = 0
+            peak_layer_cnt = -1
+            layers_out: List[Dict[str, Any]] = []
+            global_cands: List[Dict[str, Any]] = []
+
+            for b in range(nl):
+                act_c = tr_c["ffnScores"][b]
+                sig = np.maximum(act_c - tr_b["ffnScores"][b], np.float32(0.0)) if tr_b is not None else act_c
+                mean_v = float(np.mean(sig, dtype=np.float64))
+                std_v = max(1e-6, float(np.std(sig, dtype=np.float64)))
+                z_arr = (sig - mean_v) / std_v
+                max_z = float(np.max(z_arr)) if z_arr.size > 0 else 0.0
+                mask = (sig > 0.0) & (z_arr >= tau)
+                lit_idx = np.where(mask)[0]
+                cnt = int(lit_idx.size)
+                active_neuron_count += cnt
+                if cnt > peak_layer_cnt:
+                    peak_layer_cnt = cnt
+                    peak_layer = b
+
+                order = lit_idx[np.argsort(-z_arr[lit_idx])]
+                peak_pos_arr = tr_c["ffnPeakPos"][b]
+                lit_entries: List[Dict[str, Any]] = []
+                for idx_n in order[: max(cap_l, 32)]:
+                    i_n = int(idx_n)
+                    p_pos = int(peak_pos_arr[i_n])
+                    p_tok = tr_c["tokenPieces"][p_pos]["text"].strip() if 0 <= p_pos < len(tr_c["tokenPieces"]) else ""
+                    ent = {
+                        "layer": b,
+                        "neuron": i_n,
+                        "act": round(float(act_c[i_n]), 5),
+                        "diff": round(float(sig[i_n]), 5),
+                        "z": round(float(z_arr[i_n]), 2),
+                        "peakToken": p_tok,
+                    }
+                    if len(lit_entries) < cap_l:
+                        lit_entries.append(ent)
+                    global_cands.append(ent)
+
+                heads_sorted = sorted(tr_c["headPeaks"][b], key=lambda x: -x["focus"])[:4]
+                top_heads = [
+                    {
+                        "head": int(h["head"]),
+                        "focus": round(float(h["focus"]), 4),
+                        "targetPos": int(h["targetPos"]),
+                        "targetToken": tr_c["tokenPieces"][int(h["targetPos"])]["text"]
+                        if 0 <= int(h["targetPos"]) < len(tr_c["tokenPieces"])
+                        else "",
+                    }
+                    for h in heads_sorted
+                ]
+                layers_out.append(
+                    {
+                        "layer": b,
+                        "activeCount": cnt,
+                        "activePct": round((100.0 * cnt) / max(1, dh), 2),
+                        "maxZ": round(max_z, 2),
+                        "activeNeurons": lit_entries,
+                        "topHeads": top_heads,
+                    }
+                )
+
+            global_cands.sort(key=lambda e: -e["z"])
+            top_neurons = [
+                {
+                    **n,
+                    "promotedWords": self._logit_lens_words_for_ffn_neuron_unlocked(int(n["layer"]), int(n["neuron"]), 4),
+                }
+                for n in global_cands[:14]
+            ]
+
+            lg_c = tr_c["logits"].astype(np.float64)
+            mx_l = float(np.max(lg_c))
+            probs = np.exp(lg_c - mx_l)
+            probs /= max(1e-12, float(np.sum(probs)))
+            delta_lg = (tr_c["logits"] - tr_b["logits"]) if tr_b is not None else tr_c["logits"]
+            rank_score = delta_lg + 0.60 * (tr_c["logits"] - mx_l)
+            base_lg = tr_b["logits"] if tr_b is not None else tr_c["logits"]
+            sup_score = (-delta_lg) + 0.45 * (base_lg - float(np.max(base_lg)))
+            cand_v = np.argsort(-rank_score)[:320]
+            tok = self.pg.tokenizer
+            seen_t = set()
+            promoted_tokens: List[Dict[str, Any]] = []
+            for tid in cand_v:
+                raw_dec = tok.decode([int(tid)]).replace("\n", " ")
+                is_word_start = raw_dec.startswith(" ") or bool(re.match(r"^[A-Z][A-Za-z]{1,}$", raw_dec))
+                txt = raw_dec.strip()
+                if not is_word_start or not re.match(r"^[A-Za-z]{2,}$", txt):
+                    continue
+                low = txt.lower()
+                if low in seen_t:
+                    continue
+                seen_t.add(low)
+                promoted_tokens.append(
+                    {
+                        "tokenId": int(tid),
+                        "token": txt,
+                        "logit": round(float(tr_c["logits"][int(tid)]), 4),
+                        "deltaLogit": round(float(delta_lg[int(tid)]), 4),
+                        "prob": round(float(probs[int(tid)]), 5),
+                    }
+                )
+                if len(promoted_tokens) >= 22:
+                    break
+
+            sup_v = np.argsort(-sup_score)[:320]
+            seen_sup = set()
+            suppressed_tokens: List[Dict[str, Any]] = []
+            for tid in sup_v:
+                if float(delta_lg[int(tid)]) >= 0.0:
+                    continue
+                raw_dec = tok.decode([int(tid)]).replace("\n", " ")
+                is_word_start = raw_dec.startswith(" ") or bool(re.match(r"^[A-Z][A-Za-z]{1,}$", raw_dec))
+                txt = raw_dec.strip()
+                if not is_word_start or not re.match(r"^[A-Za-z]{2,}$", txt):
+                    continue
+                low = txt.lower()
+                if low in seen_sup or low in seen_t:
+                    continue
+                seen_sup.add(low)
+                suppressed_tokens.append(
+                    {
+                        "tokenId": int(tid),
+                        "token": txt,
+                        "logit": round(float(tr_c["logits"][int(tid)]), 4),
+                        "deltaLogit": round(float(delta_lg[int(tid)]), 4),
+                        "prob": round(float(probs[int(tid)]), 5),
+                    }
+                )
+                if len(suppressed_tokens) >= 14:
+                    break
+
+            res: Dict[str, Any] = {
+                "ok": True,
+                "prompt": tr_c["cleanPrompt"],
+                "baselinePrompt": (baseline_prompt or "The thing was there today.") if contrastive else "",
+                "thresholdSigma": tau,
+                "contrastive": bool(contrastive),
+                "totalLayers": nl,
+                "dModel": dm,
+                "dFfn": dh,
+                "totalFfnNeurons": nl * dh,
+                "activeNeuronCount": active_neuron_count,
+                "activePct": round((100.0 * active_neuron_count) / max(1, nl * dh), 3),
+                "peakLayer": peak_layer,
+                "tokens": tr_c["tokenPieces"],
+                "layers": layers_out,
+                "topNeurons": top_neurons,
+                "promotedTokens": promoted_tokens,
+                "suppressedTokens": suppressed_tokens,
+            }
+            if include_internal:
+                res["_nf_c"] = tr_c["nf"]
+                res["_nf_b"] = tr_b["nf"] if tr_b is not None else None
+            return res
+
+    def steer_concept_circuit(
+        self,
+        prompt: str = "The golden dragon guarded a glowing lantern by the sea.",
+        *,
+        baseline_prompt: str = "The thing was there today.",
+        threshold_sigma: float = 2.5,
+        gain: float = 0.65,
+        contrastive: bool = True,
+        max_neurons_per_layer: int = 32,
+    ) -> Dict[str, Any]:
+        """Surgically amplify (`gain > 0`) or dampen/zero-ablate (`gain < 0`, `-1.0` = full ablation) ONLY the thresholded `z >= tau` concept circuit."""
+        g = float(np.clip(float(gain), -1.0, 2.0))
+        cap_n = int(np.clip(int(max_neurons_per_layer or 32), 1, 256))
+        before = self.probe_concept_activations(
+            prompt,
+            baseline_prompt=baseline_prompt,
+            threshold_sigma=threshold_sigma,
+            contrastive=contrastive,
+            max_per_layer=max(cap_n, 24),
+            include_internal=True,
+        )
+        nf_c = before.pop("_nf_c", None)
+        nf_b = before.pop("_nf_b", None)
+
+        modified_tensors: List[str] = []
+        modified_neurons = 0
+        with self._lock:
+            self._refresh_anchors_if_reloaded_unlocked()
+            tau = float(before["thresholdSigma"])
+            for l_obj in before["layers"]:
+                chosen = list(l_obj.get("activeNeurons") or [])[:cap_n]
+                if not chosen:
+                    continue
+                t_key = f"ffn{int(l_obj['layer'])}.W2"
+                if t_key not in self.pg.params:
+                    continue
+                w2 = self._ensure_editable_param_unlocked(t_key)
+                for n_obj in chosen:
+                    col_i = int(n_obj["neuron"])
+                    z_v = float(n_obj["z"])
+                    excess = min(2.0, (z_v - tau) / max(0.5, tau) + 0.40)
+                    if g <= -0.98:
+                        mult = 0.0
+                    elif g < 0.0:
+                        mult = max(0.0, 1.0 + g * min(1.0, 0.75 * excess))
+                    else:
+                        mult = 1.0 + g * 0.55 * excess
+                    w2[:, col_i] *= np.float32(mult)
+                    modified_neurons += 1
+                modified_tensors.append(t_key)
+
+            if nf_c is not None and "out0.Wo" in self.pg.params:
+                d_vec = (nf_c - nf_b) if nf_b is not None else nf_c
+                d_nrm = float(np.linalg.norm(d_vec))
+                if d_nrm > 1e-5:
+                    u_dir = (d_vec / d_nrm).astype(np.float32)
+                    wo = self._ensure_editable_param_unlocked("out0.Wo")
+                    dots = wo @ u_dir
+                    std_p = float(np.sqrt(np.mean(np.square(dots, dtype=np.float64)))) or 1e-6
+                    cut = min(tau, 2.2) * std_p
+                    hit_rows = np.where(dots >= cut)[0]
+                    if hit_rows.size > 0:
+                        alphas = (g * 0.28 * dots[hit_rows]).astype(np.float32)[:, None]
+                        wo[hit_rows] += alphas * u_dir[None, :]
+                        if "out0.Wo" not in modified_tensors:
+                            modified_tensors.append("out0.Wo")
+
+            total_dsq = 0.0
+            for k in modified_tensors:
+                cur = np.asarray(self.pg.params[k], dtype=np.float32)
+                anc = self._anchor_wo if k == "out0.Wo" else (self._anchor_w2 if k == self._w2_key else self._edit_anchors[k])
+                diff = (cur - anc).ravel()
+                total_dsq += float(np.dot(diff, diff))
+
+            self._shared_kv_decoders = {}
+            self._update_count += 1
+            self._last_reward = g
+            act_lbl = "Boost" if g >= 0 else ("Ablate" if g <= -0.98 else "Dampen")
+            self._last_action_text = f'Concept {act_lbl} ({g:+.2f}) "{before["prompt"][:32]}"'
+
+        after = self.probe_concept_activations(
+            prompt,
+            baseline_prompt=baseline_prompt,
+            threshold_sigma=threshold_sigma,
+            contrastive=contrastive,
+            max_per_layer=24,
+        )
+        return {
+            "ok": True,
+            "prompt": before["prompt"],
+            "gain": g,
+            "thresholdSigma": before["thresholdSigma"],
+            "modifiedTensors": modified_tensors,
+            "modifiedNeuronsCount": modified_neurons,
+            "totalFfnNeurons": before["totalFfnNeurons"],
+            "touchedPct": round((100.0 * modified_neurons) / max(1, int(before["totalFfnNeurons"])), 3),
+            "deltaNorm": round(math.sqrt(total_dsq), 5),
+            "updateCount": int(self._update_count),
+            "beforeTopTokens": before["promotedTokens"][:6],
+            "afterTopTokens": after["promotedTokens"][:6],
+            "probe": after,
+        }
+
     def get_corpora_catalog(self) -> Dict[str, Any]:
         """Return all exposed local zero-API training corpora and cumulative timed training telemetry."""
         cache_sel = Path.home() / ".cache" / "sel"
@@ -2532,6 +3375,18 @@ class BigBabyTalkKinderaEngine:
         if eff_key == "corpus_sel_code" and not include_code and corpus_key != "corpus_sel_code":
             eff_key = "corpus_schoolhouse"
         cache_sel = Path.home() / ".cache" / "sel"
+
+        if eff_key == "corpus_tom":
+            try:
+                from bigbabytalk.procedural_subjects import _render_tom_episode
+                return (_render_tom_episode(rng, exclude_heldout=True).strip(), "Theory of Mind & Natural Empathy")
+            except Exception:
+                tom_fallbacks = (
+                    '"I am not feeling very well today and I am pretty tired." said James.\n"I am sorry you are feeling under the weather, James. Take it slow and get some rest—we do not have to rush anything." said Lily.',
+                    '"Sam put the brass key inside the basket and stepped outside out of sight. While he was gone, Noah moved the brass key into the drawer. Where does Sam think the brass key is?" asked James.\n"Sam still thinks the brass key is in the basket, because he was outside and never saw Noah move it to the drawer." said Lily.',
+                    '"Arthur tasted Clara\'s lemonade, winced privately because it was too sour, and smiled saying, \'Thank you for making this, Clara!\' Why did he say thanks?" asked James.\n"Arthur privately found it sour, and he thanked Clara kindly to spare her feelings." said Lily.',
+                )
+                return (rng.choice(tom_fallbacks), "Theory of Mind & Natural Empathy")
 
         if eff_key == "corpus_chess":
             chess_lessons = (
@@ -2762,6 +3617,7 @@ class BigBabyTalkKinderaEngine:
             "corpus_plays",
             "corpus_preschool",
             "corpus_schoolhouse",
+            "corpus_tom",
             "corpus_lexicon",
             "corpus_instruct",
             "corpus_simplewiki",
@@ -3409,9 +4265,9 @@ class BigBabyTalkKinderaEngine:
                 [0.0]
                 if eff_temp <= 1e-4
                 else (
-                    [max(0.32, eff_temp * 0.78), eff_temp, min(1.25, eff_temp * 1.22)]
+                    [max(0.18, eff_temp * 0.55), min(0.42, eff_temp), min(0.60, eff_temp * 1.08)]
                     if (is_open_chat or prior_asst_texts or eff_temp >= 0.45)
-                    else [eff_temp]
+                    else [min(0.45, eff_temp)]
                 )
             )
             step_budget = min(cap_new, 42) if is_open_chat else cap_new
@@ -3503,7 +4359,8 @@ class BigBabyTalkKinderaEngine:
                     cv = em_mat[[tid % em_mat.shape[0] for tid in gen_ids]].mean(axis=0)
                     cn = float(np.linalg.norm(cv))
                     if cn > 1e-8:
-                        sim_bonus = 1.45 * float(np.dot(q_vec, cv / cn))
+                        # Gentle topic-relevance tie-breaker (0.18 instead of 1.45 so high-temp parroting never overrides trained ToM likelihood!)
+                        sim_bonus = 0.18 * float(np.dot(q_vec, cv / cn))
                 dyadic_bonus = 0.35 if re.search(r"\b(i|my|me|we|you|your)\b", low_c) else 0.0
                 storybook_pen = (
                     2.6
@@ -3613,6 +4470,30 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
             if route == "/v1/weights/catalog":
                 self._send_json(200, engine.get_weights_catalog())
                 return
+            if route == "/v1/weights/sparse_network":
+                qs_s = parse_qs(parsed.query)
+                t_nm = (qs_s.get("name") or [""])[0].strip()
+                r_i = int((qs_s.get("r") or ["0"])[0])
+                c_i = int((qs_s.get("c") or ["0"])[0])
+                sig_f = float((qs_s.get("sigma") or ["2.0"])[0])
+                self._send_json(200, engine.extract_sparse_subnetwork(t_nm, r=r_i, c=c_i, min_sigma=sig_f))
+                return
+            if route == "/v1/weights/concept_probe":
+                qs_p = parse_qs(parsed.query)
+                p_txt = (qs_p.get("prompt") or ["The golden dragon guarded a glowing lantern by the sea."])[0]
+                b_txt = (qs_p.get("baseline") or ["The thing was there today."])[0]
+                sig_p = float((qs_p.get("sigma") or ["2.5"])[0])
+                contr_p = (qs_p.get("contrastive") or ["1"])[0].lower() not in ("0", "false", "no")
+                self._send_json(
+                    200,
+                    engine.probe_concept_activations(
+                        p_txt,
+                        baseline_prompt=b_txt,
+                        threshold_sigma=sig_p,
+                        contrastive=contr_p,
+                    ),
+                )
+                return
             if route == "/v1/weights/slice":
                 qs = parse_qs(parsed.query)
                 t_name = (qs.get("name") or [""])[0].strip()
@@ -3708,10 +4589,29 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                     if "temperature" in body:
                         t_in = body.get("temperature")
                         engine._temperature_override = None if t_in is None else float(np.clip(float(t_in), 0.0, 1.50))
+                    if "force_cpu" in body:
+                        engine._force_cpu = bool(body.get("force_cpu"))
+                        os.environ["KINDERA_FORCE_CPU"] = "1" if engine._force_cpu else "0"
                     cur_inc = bool(getattr(engine, "_corpus_include_code", False))
+                    cur_fcpu = bool(getattr(engine, "_force_cpu", False))
                     ov_cur = getattr(engine, "_temperature_override", None)
                     cur_temp = 0.72 if ov_cur is None else float(ov_cur)
-                self._send_json(200, {"ok": True, "include_code": cur_inc, "temperature": round(cur_temp, 2)})
+                self._send_json(200, {
+                    "ok": True,
+                    "include_code": cur_inc,
+                    "temperature": round(cur_temp, 2),
+                    "force_cpu": cur_fcpu,
+                    "compute_backend": "cpu-numpy-accelerate (forced)" if cur_fcpu else "auto",
+                })
+                return
+
+            if self.path.startswith("/v1/motor/step"):
+                out = engine.step_motor_pathway(
+                    cue_text=str(body.get("cue_text", "") or ""),
+                    target_gesture=str(body.get("target_gesture", "") or ""),
+                    reward=float(body.get("reward", 2.5)),
+                )
+                self._send_json(200, out)
                 return
 
             if self.path.startswith("/v1/context/flush"):
@@ -3748,6 +4648,50 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                     self._send_json(200, out)
                 except KeyError as exc:
                     self._send_json(404, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path.startswith("/v1/weights/filter"):
+                try:
+                    out = engine.apply_weight_filter(
+                        name=str(body.get("name", "")).strip(),
+                        filter_kind=str(body.get("filter", "contrast")),
+                        strength=float(body.get("strength", 0.45)),
+                        radius=int(body.get("radius", 2)),
+                        scope=str(body.get("scope", "tensor")),
+                        preserve_norm=bool(body.get("preserve_norm", True)),
+                    )
+                    self._send_json(200, out)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path.startswith("/v1/weights/concept_probe"):
+                try:
+                    out = engine.probe_concept_activations(
+                        str(body.get("prompt", "") or "The golden dragon guarded a glowing lantern by the sea."),
+                        baseline_prompt=str(body.get("baseline_prompt", body.get("baselinePrompt", "The thing was there today.")) or "The thing was there today."),
+                        threshold_sigma=float(body.get("threshold_sigma", body.get("thresholdSigma", 2.5))),
+                        contrastive=bool(body.get("contrastive", True)),
+                        max_per_layer=int(body.get("max_per_layer", body.get("maxPerLayer", 24))),
+                    )
+                    self._send_json(200, out)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path.startswith("/v1/weights/concept_steer"):
+                try:
+                    out = engine.steer_concept_circuit(
+                        str(body.get("prompt", "") or "The golden dragon guarded a glowing lantern by the sea."),
+                        baseline_prompt=str(body.get("baseline_prompt", body.get("baselinePrompt", "The thing was there today.")) or "The thing was there today."),
+                        threshold_sigma=float(body.get("threshold_sigma", body.get("thresholdSigma", 2.5))),
+                        gain=float(body.get("gain", 0.65)),
+                        contrastive=bool(body.get("contrastive", True)),
+                        max_neurons_per_layer=int(body.get("max_neurons_per_layer", body.get("maxNeuronsPerLayer", 32))),
+                    )
+                    self._send_json(200, out)
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 return
