@@ -1351,33 +1351,42 @@ class BigBabyTalkKinderaEngine:
             probs = np.exp(lg64 - np.max(lg64))
             probs = (probs / np.sum(probs)).astype(np.float32)
 
-            raw_act_ids = (
-                self.pg.tokenizer.encode(" " + action_text.strip())[:10]
-                if action_text.strip()
-                else self._last_gen_ids[:10]
-            )
-            if not raw_act_ids:
-                raw_act_ids = [int(np.argmax(probs))]
+            is_silence_foul = action_text.strip() == "__SILENCE__" or (not action_text.strip() and not self._last_gen_ids and (reward <= -18.0 or (factor is not None and float(factor) <= 0.40)))
+            if is_silence_foul:
+                silence_toks: List[int] = []
+                for s_str in ('"', '"\n', '\n', '""'):
+                    silence_toks.extend(int(t) for t in self.pg.tokenizer.encode(s_str))
+                raw_act_ids = list(dict.fromkeys(silence_toks))[:8] or [int(np.argmax(probs))]
+            else:
+                raw_act_ids = (
+                    self.pg.tokenizer.encode(" " + action_text.strip())[:10]
+                    if action_text.strip()
+                    else self._last_gen_ids[:10]
+                )
+                if not raw_act_ids:
+                    raw_act_ids = [int(np.argmax(probs))]
 
-            # Exact reciprocal multiplicative factor `f` (1.25 win, 0.80 miss -> 1.25 * 0.80 = 1.000; 0.74 cross-turn repeat; 0.68 harsh wrong-POS / 3+ repeat!)
+            # Multiplicative factor `f`: 1.25 win, 0.80 normal miss, and harsher foul/silence damping (0.52 foul, 0.42 severe foul, 0.35 silence foul!)
             if factor is not None and float(factor) > 0:
-                mult_f = float(np.clip(float(factor), 0.50, 2.00))
-            elif reward <= -14.0:
-                mult_f = 0.68
+                mult_f = float(np.clip(float(factor), 0.25, 2.00))
+            elif reward <= -24.0 or is_silence_foul:
+                mult_f = 0.35
+            elif reward <= -20.0:
+                mult_f = 0.42
             elif reward <= -11.5:
-                mult_f = 0.74
+                mult_f = 0.52
             else:
                 # Map legacy signed delta (+10 / -10) onto exact reciprocal factor exp(±ln(1.25)) = 1.25 / 0.80
                 mult_f = float(np.exp(np.clip(reward / 10.0, -1.75, 1.0) * np.log(1.25)))
 
-            log_gain = float(np.log(mult_f))  # +0.2231 for ×1.25, -0.2231 for ×0.80
-            eff_lr = float(np.clip(lr, 1e-6, 4.2e-4))
+            log_gain = float(np.log(mult_f))
+            eff_lr = float(np.clip(lr, 1e-6, 4.8e-4))
 
-            # Multiplicative Synaptic Scaling (Reward-Weighted / Exponentiated Policy Update):
-            # - Wins (mult_f > 1.0): multiply up active winning token pathways by `mult_f` (`log_gain > 0`).
-            # - Misses (mult_f < 1.0): multiplicatively dampen (`× mult_f`) ONLY non-stopword error rows toward
-            #   their anchor (zero raw negative gradient subtraction on English grammar!), while multiplying UP
-            #   the Referee's ground-truth `target_text` pathway by the reciprocal gain `1 / mult_f`!
+            # Multiplicative Synaptic Scaling + Active Foul/Silence Inhibition:
+            # - Wins (mult_f > 1.0): multiply up active winning token pathways by `mult_f`.
+            # - Normal misses (0.65 < mult_f < 1.0): dampen plastic error rows (`× mult_f`) while exciting `target_text`.
+            # - Fouls & Silence (mult_f <= 0.60): actively inhibit offending non-stopword foul / premature-silence stop rows
+            #   even at the base checkpoint anchor (leaving English grammar stopwords untouched!), plus boost `target_text`!
             grad_logits = np.zeros_like(probs)
             delta_wo = 0.998 * (cur_wo - self._anchor_wo)
             delta_w2 = 0.998 * (cur_w2 - self._anchor_w2)
@@ -1398,19 +1407,32 @@ class BigBabyTalkKinderaEngine:
                             s_set.add(int(sid))
                     stop_ids = s_set
                     self._stop_token_ids = stop_ids
-                content_bad = [int(t) % delta_wo.shape[0] for t in raw_act_ids if int(t) not in stop_ids]
-                # Pure multiplicative damping (`× mult_f`, e.g. ×0.80) on wrong-choice plastic rows!
+                content_bad = (
+                    [int(t) % delta_wo.shape[0] for t in raw_act_ids]
+                    if is_silence_foul
+                    else [int(t) % delta_wo.shape[0] for t in raw_act_ids if int(t) not in stop_ids]
+                )
                 for tid in set(content_bad):
                     delta_wo[tid] *= np.float32(mult_f)
 
-                if target_text.strip():
-                    tgt_ids = list(self.pg.tokenizer.encode(" " + target_text.strip()))[:12]
+                # Active foul & silence inhibition against offending non-stopword rows (works even when `delta_wo[tid] == 0`!)
+                if mult_f <= 0.60 and content_bad:
+                    uniq_bad = list(dict.fromkeys(content_bad))
+                    inhib_scale = min(4.5, float((1.0 / max(0.25, mult_f)) - 1.0) * 1.65)
+                    for tid in uniq_bad:
+                        grad_logits[tid] -= (inhib_scale / float(len(uniq_bad)))
+                        grad_logits += (probs * (inhib_scale / float(len(uniq_bad))))
+
+                eff_target = target_text.strip() or ("I would love to play and answer clearly!" if is_silence_foul else "")
+                if eff_target:
+                    tgt_ids = list(self.pg.tokenizer.encode(" " + eff_target))[:12]
                     if tgt_ids:
-                        recip_gain = float((1.0 / max(0.5, mult_f)) - 1.0) * 4.0  # 1/0.80 = 1.25 -> +1.0 excitatory target gain
+                        recip_gain = min(5.0, float((1.0 / max(0.30, mult_f)) - 1.0) * 3.2)
+                        tgt_grad = np.zeros_like(probs)
                         for tid in tgt_ids:
-                            grad_logits[int(tid) % grad_logits.shape[0]] += 1.0
-                            grad_logits -= probs
-                        grad_logits *= (recip_gain / float(len(tgt_ids)))
+                            tgt_grad[int(tid) % tgt_grad.shape[0]] += 1.0
+                            tgt_grad -= probs
+                        grad_logits += tgt_grad * (recip_gain / float(len(tgt_ids)))
 
             d_wo = eff_lr * np.outer(grad_logits, nf)
             d_h = cur_wo.T @ grad_logits
