@@ -140,13 +140,10 @@ def build_subword_deranged_lexicon_pairs(
       2. Identical multiset of every BPE subword token ID across Real and Fake sets (`<= 50.0%` Bag-of-Subwords!),
       3. Identical character-length mean and variance (`50.0%` char-length shortcut).
     """
-    dict_path = Path("/usr/share/dict/words")
-    known_english = (
-        {w.strip().lower() for w in dict_path.read_text(encoding="utf-8", errors="ignore").splitlines() if w.strip()}
-        if dict_path.is_file()
-        else {w.lower() for w, _, _ in TRAIN_LEXICON_WITH_GLOSS + HELDOUT_A15_LEXICON_WITH_GLOSS}
+    from emergent_inference.dictionary import get_known_english_words
+    known_english = get_known_english_words(
+        w.lower() for w, _, _ in TRAIN_LEXICON_WITH_GLOSS + HELDOUT_A15_LEXICON_WITH_GLOSS
     )
-    known_english.update(w.lower() for w, _, _ in TRAIN_LEXICON_WITH_GLOSS + HELDOUT_A15_LEXICON_WITH_GLOSS)
 
     by_k: Dict[int, List[Tuple[str, Tuple[int, ...], str, str]]] = {}
     for w, gloss, sent in lexicon:
