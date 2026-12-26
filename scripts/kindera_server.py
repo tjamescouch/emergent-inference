@@ -122,9 +122,14 @@ def _format_kindera_messages_with_eviction(
             content = str(raw_content or "").strip()
 
         if role == "system":
-            if content.startswith("[Earlier:") and len(content) <= 220:
-                note = _normalize_chat_utterance(content.strip("[]"))
-                turns.append((note, "said", "Okay, I remember."))
+            if content:
+                if content.startswith("[Earlier:") and len(content) <= 240:
+                    note = _normalize_chat_utterance(content.strip("[]"))
+                    turns.append((note, "said", "Okay, I remember."))
+                else:
+                    sys_note = _normalize_chat_utterance(content[:600])
+                    if sys_note:
+                        turns.append((sys_note, "said", "Okay, I understand."))
             continue
 
         if role == "user":
