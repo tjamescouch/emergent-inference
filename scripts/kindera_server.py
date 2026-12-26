@@ -2899,6 +2899,18 @@ class BigBabyTalkKinderaEngine:
                 self._capture_probe_unlocked(live_turn_full)
                 self._last_probe_ts = time.time()
 
+            # Record ONLY the active messages that actually fit inside the 2,048-token KV window (excluding already-evicted older turns!)
+            kept_msgs_tail: List[Dict[str, Any]] = []
+            acc_m_tok = 0
+            for m_rev in reversed(list(messages or [])):
+                m_txt = str(m_rev.get("content", "") or "")
+                m_t = len(tok.encode(m_txt)) + 6
+                if kept_msgs_tail and (acc_m_tok + m_t > L):
+                    break
+                kept_msgs_tail.append(m_rev)
+                acc_m_tok += m_t
+            kept_msgs_tail.reverse()
+
             self._last_gen_ids = best_gen_ids
             self._record_context_snapshot_unlocked(
                 kind="chat_completions",
@@ -2908,7 +2920,7 @@ class BigBabyTalkKinderaEngine:
                 raw_prompt=prompt_str,
                 ctx_ids=ctx_ids,
                 out_ids=best_gen_ids,
-                messages=messages,
+                messages=kept_msgs_tail,
                 output_text=out_text_joined,
                 temperature=temperature,
                 top_p=top_p,
