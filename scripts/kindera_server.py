@@ -213,6 +213,7 @@ class BigBabyTalkKinderaEngine:
         self._last_mech: Dict[str, Any] = {}
         self._static_tensor_stats: Dict[str, Dict[str, float]] = {}
         self._edit_anchors: Dict[str, np.ndarray] = {}
+        self._restore_sleep_tensors_if_present_unlocked()
         self._live_act_tensors: Dict[str, np.ndarray] = {}
         self._act_valid_tokens: int = 1
         self._context_seq: int = 0
@@ -388,11 +389,79 @@ class BigBabyTalkKinderaEngine:
         tmp_m.replace(manifest_p)
         return meta
 
+    def _sleep_snapshot_paths_unlocked(self) -> Tuple[Path, Path]:
+        base = getattr(self, "_override_npz", None)
+        snap_dir = base.parent if (base is not None and base.parent.is_dir()) else Path(self.pg.bundle_dir)
+        return (
+            snap_dir / "kindera_sleep_consolidated_tensors.npz",
+            snap_dir / "kindera_sleep_consolidated_meta.json",
+        )
+
+    def _save_sleep_tensors_to_disk_unlocked(self) -> Dict[str, Any]:
+        """Persist live modified weight tensors (`out0.Wo`, `ffn*.W2`, and CT-painted tensors) to disk on Force Sleep."""
+        snap_npz, snap_meta = self._sleep_snapshot_paths_unlocked()
+        snap_npz.parent.mkdir(parents=True, exist_ok=True)
+        arrays: Dict[str, np.ndarray] = {}
+        saved_names: List[str] = []
+
+        always_keys = [k for k in ("out0.Wo", self._w2_key) if k in self.pg.params]
+        for k_name in always_keys:
+            arrays[f"p::{k_name}"] = np.ascontiguousarray(np.asarray(self.pg.params[k_name], dtype=np.float32))
+            saved_names.append(k_name)
+
+        edit_anchors = getattr(self, "_edit_anchors", None) or {}
+        for ek, orig_arr in edit_anchors.items():
+            if ek in self.pg.params and f"p::{ek}" not in arrays:
+                diff = np.asarray(self.pg.params[ek], dtype=np.float32) - np.asarray(orig_arr, dtype=np.float32)
+                if float(np.dot(diff.ravel(), diff.ravel())) > 1e-14:
+                    arrays[f"p::{ek}"] = np.ascontiguousarray(np.asarray(self.pg.params[ek], dtype=np.float32))
+                    saved_names.append(ek)
+
+        tmp_npz = snap_npz.parent / f".kindera_sleep_tensors.tmp.{os.getpid()}.npz"
+        np.savez(tmp_npz, **arrays)
+        tmp_npz.replace(snap_npz)
+        n_bytes = int(snap_npz.stat().st_size)
+
+        meta = {
+            "saved_path": str(snap_npz),
+            "saved_tensors": saved_names,
+            "saved_bytes": n_bytes,
+            "base_round": int(getattr(self, "_loaded_hub_round", 0)),
+            "update_count": int(self._update_count),
+            "timestamp_ms": int(time.time() * 1000),
+        }
+        tmp_meta = snap_meta.parent / f".kindera_sleep_meta.tmp.{os.getpid()}.json"
+        tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        tmp_meta.replace(snap_meta)
+        return meta
+
+    def _restore_sleep_tensors_if_present_unlocked(self) -> None:
+        """Reload persisted Force Sleep tensor snapshot on boot if at or newer than `_loaded_hub_round`."""
+        snap_npz, snap_meta = self._sleep_snapshot_paths_unlocked()
+        if not snap_npz.is_file() or not snap_meta.is_file():
+            return
+        try:
+            meta = json.loads(snap_meta.read_text(encoding="utf-8"))
+            if int(meta.get("base_round", 0)) < int(getattr(self, "_loaded_hub_round", 0)):
+                return
+            with np.load(snap_npz, allow_pickle=False) as z:
+                for z_key in z.files:
+                    t_name = z_key[3:] if z_key.startswith("p::") else z_key
+                    if t_name not in self.pg.params:
+                        continue
+                    if t_name not in ("out0.Wo", self._w2_key) and t_name not in self._edit_anchors:
+                        self._edit_anchors[t_name] = np.array(self.pg.params[t_name], dtype=np.float32, copy=True)
+                    self.pg.params[t_name] = np.asarray(z[z_key], dtype=np.float32)
+            self._update_count = max(int(self._update_count), int(meta.get("update_count", 0)))
+        except Exception:
+            pass
+
     def force_sleep_consolidate(self, sleep: bool = True) -> Dict[str, Any]:
-        """Enter or exit forced sleep mode; on sleep entry, consolidate & flush online deltas into DiLoCo."""
+        """Enter or exit forced sleep mode; on sleep entry, consolidate, save live tensors to disk, & flush DiLoCo deltas."""
         with self._lock:
             self._sleeping = bool(sleep)
             exported = None
+            saved_disk = None
             if sleep:
                 exported = self._export_online_diloco_delta_unlocked()
                 # Gentle homeostatic synaptic downscaling (5% decay toward anchor after exporting DiLoCo delta)
@@ -402,12 +471,14 @@ class BigBabyTalkKinderaEngine:
                 if self._w2_key in self.pg.params:
                     cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
                     self.pg.params[self._w2_key] = self._anchor_w2 + 0.95 * (cur_w2 - self._anchor_w2)
+                saved_disk = self._save_sleep_tensors_to_disk_unlocked()
                 gc.collect()
             return {
                 "ok": True,
                 "sleeping": bool(self._sleeping),
                 "update_count": int(self._update_count),
                 "exported_diloco": exported,
+                "saved_disk": saved_disk,
                 "hub_round": int(getattr(self, "_loaded_hub_round", 0)),
             }
 
