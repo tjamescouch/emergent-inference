@@ -253,6 +253,15 @@ class BigBabyTalkKinderaEngine:
         # Optional toggleable Running Training Impact Meter (OFF by default to add zero overhead unless enabled!)
         self._impact_tracking_enabled: bool = False
         self._running_path_energy: float = 0.0
+        # Cumulative Positive vs Negative Reinforcement Learning Ledger (O(1) scalar accounting for Chess Eval Indicator)
+        self._rl_pos_points: float = 0.0
+        self._rl_neg_points: float = 0.0
+        self._rl_pos_count: int = 0
+        self._rl_neg_count: int = 0
+        self._rl_pos_log_gain: float = 0.0
+        self._rl_neg_log_gain: float = 0.0
+        self._rl_last_delta: float = 0.0
+        self._rl_history: List[Dict[str, Any]] = []
         self._running_path_length: float = 0.0
         self._cached_base_sq_norm_excl_plastic: Optional[float] = None
         self._cached_anchor_total_norm: Optional[float] = None
@@ -309,8 +318,69 @@ class BigBabyTalkKinderaEngine:
         import gc
         gc.collect()
 
+    def _reset_rl_ledger_unlocked(self) -> None:
+        self._rl_pos_points = 0.0
+        self._rl_neg_points = 0.0
+        self._rl_pos_count = 0
+        self._rl_neg_count = 0
+        self._rl_pos_log_gain = 0.0
+        self._rl_neg_log_gain = 0.0
+        self._rl_last_delta = 0.0
+        self._rl_history = []
+
+    def _record_rl_ledger_step_unlocked(self, signed_points: float, mult_factor: float, label: str) -> None:
+        mf = max(0.05, float(mult_factor))
+        if abs(float(signed_points)) > 1e-4:
+            rl_u = float(signed_points)
+        else:
+            rl_u = float(math.log(mf) / math.log(1.25) * 10.0)
+        if rl_u > 1e-5:
+            self._rl_pos_points = float(getattr(self, "_rl_pos_points", 0.0)) + rl_u
+            self._rl_pos_count = int(getattr(self, "_rl_pos_count", 0)) + 1
+            self._rl_pos_log_gain = float(getattr(self, "_rl_pos_log_gain", 0.0)) + max(0.0, math.log(max(1.0, mf)))
+        elif rl_u < -1e-5:
+            self._rl_neg_points = float(getattr(self, "_rl_neg_points", 0.0)) + abs(rl_u)
+            self._rl_neg_count = int(getattr(self, "_rl_neg_count", 0)) + 1
+            self._rl_neg_log_gain = float(getattr(self, "_rl_neg_log_gain", 0.0)) + abs(min(0.0, math.log(mf)))
+        self._rl_last_delta = rl_u
+        net_pts = float(getattr(self, "_rl_pos_points", 0.0)) - float(getattr(self, "_rl_neg_points", 0.0))
+        eval_pawns = net_pts / 10.0
+        hist = getattr(self, "_rl_history", None)
+        if not isinstance(hist, list):
+            hist = []
+            self._rl_history = hist
+        hist.append({
+            "u": int(self._update_count),
+            "d": round(rl_u, 2),
+            "f": round(mf, 3),
+            "e": round(eval_pawns, 2),
+            "net": round(net_pts, 1),
+            "lbl": str(label or "turn")[:44],
+        })
+        if len(hist) > 200:
+            del hist[:-200]
+
+    def _rl_eval_snapshot_unlocked(self) -> Dict[str, Any]:
+        pos_p = float(getattr(self, "_rl_pos_points", 0.0))
+        neg_p = float(getattr(self, "_rl_neg_points", 0.0))
+        net_pts = pos_p - neg_p
+        eval_pawns = net_pts / 10.0
+        # Smooth Stockfish/Lichess sigmoid mapping onto [2.0% .. 98.0%], centered at 50.0% when net_pts == 0
+        white_pct = 50.0 + 48.0 * math.tanh(eval_pawns / 8.0)
+        return {
+            "pos_points": round(pos_p, 1),
+            "neg_points": round(neg_p, 1),
+            "pos_count": int(getattr(self, "_rl_pos_count", 0)),
+            "neg_count": int(getattr(self, "_rl_neg_count", 0)),
+            "pos_log_gain": round(float(getattr(self, "_rl_pos_log_gain", 0.0)), 4),
+            "neg_log_gain": round(float(getattr(self, "_rl_neg_log_gain", 0.0)), 4),
+            "net_points": round(net_pts, 1),
+            "eval_pawns": round(eval_pawns, 2),
+            "white_pct": round(white_pct, 2),
+            "last_delta": round(float(getattr(self, "_rl_last_delta", 0.0)), 2),
+            "history": list(getattr(self, "_rl_history", []) or [])[-160:],
+        }
     def _init_fixed_activation_buffers_unlocked(self) -> None:
-        """Preallocate fixed-capacity `[MAX_ACT_SEQ_TOKENS, ...]` float32 activation buffers once (zero per-turn allocs)."""
         params = self.pg.params
         nl = int(self.pg.spec.NL)
         v_sz, dm = params["embed0.Em"].shape
@@ -570,6 +640,8 @@ class BigBabyTalkKinderaEngine:
 
                 self._update_count += 1
                 self._last_action_text = f"sleep_consolidate({reason}:{len(ev_ids)}tok)"
+                nll_gain = max(0.5, float((sleep_nll_start or 0.0) - (sleep_nll_end or 0.0)) * 25.0 + 1.5)
+                self._record_rl_ledger_step_unlocked(nll_gain, 1.0 + min(0.20, nll_gain * 0.015), f"🌙 Sleep ({len(ev_ids)} tok)")
                 if getattr(self, "_impact_tracking_enabled", False):
                     step_e = float(np.dot(d_wo.ravel(), d_wo.ravel()))
                     if self._w2_key in self.pg.params and ffn_seq.shape[0] == S:
@@ -991,6 +1063,7 @@ class BigBabyTalkKinderaEngine:
             "delta_wo_norm": round(dw_wo_norm, 6),
             "impact_tracking_enabled": impact_enabled,
             "impact_metrics": impact_metrics,
+            "rl_eval": self._rl_eval_snapshot_unlocked(),
             "top_tokens": top_tokens,
             "timestamp_ms": int(time.time() * 1000),
         }
@@ -1541,6 +1614,7 @@ class BigBabyTalkKinderaEngine:
                 self._update_count = 0
                 self._running_path_energy = 0.0
                 self._running_path_length = 0.0
+                self._reset_rl_ledger_unlocked()
                 self._cached_base_sq_norm_excl_plastic = None
                 self._cached_anchor_total_norm = None
                 self._last_reward = 1.0
@@ -1704,7 +1778,10 @@ class BigBabyTalkKinderaEngine:
                 self._running_path_energy = float(getattr(self, "_running_path_energy", 0.0)) + step_e
                 self._running_path_length = float(getattr(self, "_running_path_length", 0.0)) + math.sqrt(max(0.0, step_e))
             self._last_reward = round(mult_f, 4)
-            self._last_action_text = f"×{mult_f:.2f} · {(action_text.strip() or 'turn')[:48]}"
+            clean_lbl = "SILENCE FOUL" if is_silence_foul else (action_text.strip() or "turn")[:42]
+            self._last_action_text = f"×{mult_f:.2f} · {clean_lbl}"
+            signed_rl = -45.0 if (is_silence_foul and reward >= -1e-4) else float(reward)
+            self._record_rl_ledger_step_unlocked(signed_rl, mult_f, clean_lbl)
 
             # Refresh snapshot matrices with updated weights
             prev_act = self._last_mech.get("activation_matrix", [])
@@ -2010,6 +2087,7 @@ class BigBabyTalkKinderaEngine:
                 self._update_count = 0
                 self._running_path_energy = 0.0
                 self._running_path_length = 0.0
+                self._reset_rl_ledger_unlocked()
                 self._cached_base_sq_norm_excl_plastic = None
                 self._cached_anchor_total_norm = None
             else:
@@ -2529,6 +2607,7 @@ class BigBabyTalkKinderaEngine:
 
                     self._update_count += 1
                     self._last_reward = round(max(0.5, 2.0 - min(1.4, step_nll * 0.18)), 3)
+                    self._record_rl_ledger_step_unlocked(float(self._last_reward) * 2.5, 1.04, f"📚 {ckey.replace('corpus_', '')}")
                     if getattr(self, "_impact_tracking_enabled", False):
                         step_e = float(np.dot(d_wo.ravel(), d_wo.ravel()))
                         if ffn_seq is not None and ffn_seq.shape[0] == S:
