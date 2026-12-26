@@ -124,7 +124,7 @@ class ByteBPETokenizer:
         cached = self._cache.get(piece)
         if cached is not None:
             return cached
-        ids = list(piece.encode("utf-8"))
+        ids = list(piece.encode("utf-8", errors="replace"))
         while len(ids) >= 2:
             best_rank = 10**12
             best_pair: Optional[Tuple[int, int, int]] = None
@@ -145,8 +145,9 @@ class ByteBPETokenizer:
         del add_special_tokens
         if not text:
             return []
+        safe_text = text.encode("utf-8", errors="replace").decode("utf-8")
         out: List[int] = []
-        for piece in _PRETOKEN_RE.findall(text):
+        for piece in _PRETOKEN_RE.findall(safe_text):
             out.extend(self._encode_piece(piece))
         return out
 
