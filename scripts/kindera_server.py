@@ -304,7 +304,7 @@ class BigBabyTalkKinderaEngine:
         self.pg.params = loaded
         self.pg.critic_params = loaded
         self.pg.spec = SelBpeSpec(
-            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m"),
+            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("hypercloned_lily_382m" if dm == 1536 and nl == 13 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m")),
             L=int(seq_l),
             DM=int(dm),
             NH=int(nh),
@@ -420,6 +420,8 @@ class BigBabyTalkKinderaEngine:
         n_p = self.pg.active_param_count()
         if getattr(self, "_override_npz", None) and n_p >= 500_000_000:
             return "biggest-lily-943m"
+        if getattr(self, "_override_npz", None) and 300_000_000 <= n_p < 500_000_000:
+            return "hyper-lily-382m"
         if getattr(self, "_override_npz", None) and 60_000_000 <= n_p <= 98_000_000:
             return "a2-80m-bpe"
         if self.pg.spec.L >= 2048:
@@ -1329,13 +1331,14 @@ class BigBabyTalkKinderaEngine:
                     staged[k_clean] = np.ascontiguousarray(np.load(fh, allow_pickle=False), dtype=np.float32)
         if "embed0.Em" not in staged or "attn0.Wq" not in staged:
             raise ValueError(f"Invalid Selection Calculus checkpoint (missing embed0.Em/attn0.Wq): {cand}")
+        from emergent_inference.menagerie import SelBpeSpec
         nl = sum(1 for k in staged if k.startswith("attn") and k.endswith(".Wq"))
         v_sz, dm = staged["embed0.Em"].shape
         seq_l = staged["posenc0.P"].shape[0]
         nh, dk, _ = staged["attn0.Wq"].shape
         dh = staged["ffn0.W1"].shape[0]
         new_spec = SelBpeSpec(
-            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m"),
+            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("hypercloned_lily_382m" if dm == 1536 and nl == 13 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m")),
             L=int(seq_l),
             DM=int(dm),
             NH=int(nh),
@@ -2930,11 +2933,12 @@ class BigBabyTalkKinderaEngine:
         with self._lock:
             if not getattr(self, "_override_npz", None):
                 self.pg.maybe_hot_reload(force=False)
-            is_biggest = self.pg.active_param_count() >= 500_000_000
+            n_p = self.pg.active_param_count()
+            persona = "Biggest-Lily" if n_p >= 500_000_000 else ("Hyper-Lily" if n_p >= 300_000_000 else self.pg.persona_title())
             return {
                 "status": "ok",
                 "provider": "bigbabytalk",
-                "persona": "Biggest-Lily" if is_biggest else self.pg.persona_title(),
+                "persona": persona,
                 "active_model": self._canonical_model_id_unlocked(),
                 "parameters": self.pg.active_param_count(),
                 "context_tokens": int(self.pg.spec.L),

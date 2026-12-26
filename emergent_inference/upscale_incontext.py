@@ -112,13 +112,17 @@ def make_upscaled_spec(
     nl_small = int(small_spec.NL)
     nl_big = nl_small + int(extra_interleaved_layers)
 
-    # Evenly space `extra_interleaved_layers` new identity-residual blocks after interior/top blocks:
+    # Evenly space `extra_interleaved_layers` new identity-residual blocks in interior positions `1 .. nl_big - 2`
+    # so both Layer 0 and Top Layer `nl_big - 1` remain mature cloned layers with live Step-0 activations:
     new_positions: List[int] = []
     if extra_interleaved_layers > 0:
-        stride = nl_big / float(extra_interleaved_layers)
+        max_pos = max(1, nl_big - 2) if nl_big - 2 >= extra_interleaved_layers else (nl_big - 1)
+        stride = max_pos / float(extra_interleaved_layers + 1)
         for k in range(extra_interleaved_layers):
-            pos = min(nl_big - 1, max(1, int(round((k + 1) * stride)) - 1))
-            while pos in new_positions and pos > 0:
+            pos = min(max_pos, max(1, int(round((k + 1) * stride))))
+            while pos in new_positions and pos < max_pos:
+                pos += 1
+            while pos in new_positions and pos > 1:
                 pos -= 1
             new_positions.append(pos)
     new_layer_tuple = tuple(sorted(set(new_positions)))
