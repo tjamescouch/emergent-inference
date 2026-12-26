@@ -243,6 +243,7 @@ class BigBabyTalkKinderaEngine:
         self._static_tensor_stats: Dict[str, Dict[str, float]] = {}
         self._edit_anchors: Dict[str, np.ndarray] = {}
         self._restore_sleep_tensors_if_present_unlocked()
+        self._calibrated_context_L: int = self._calibrate_positional_horizon_unlocked()
         self._live_act_tensors: Dict[str, np.ndarray] = {}
         self._act_valid_tokens: int = 1
         self._context_seq: int = 0
@@ -304,7 +305,7 @@ class BigBabyTalkKinderaEngine:
         self.pg.params = loaded
         self.pg.critic_params = loaded
         self.pg.spec = SelBpeSpec(
-            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m"),
+            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("hypercloned_lily_382m" if dm == 1536 and nl == 13 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m")),
             L=int(seq_l),
             DM=int(dm),
             NH=int(nh),
@@ -420,18 +421,67 @@ class BigBabyTalkKinderaEngine:
         n_p = self.pg.active_param_count()
         if getattr(self, "_override_npz", None) and n_p >= 500_000_000:
             return "biggest-lily-943m"
+        if getattr(self, "_override_npz", None) and 300_000_000 <= n_p < 500_000_000:
+            return "hyper-lily-382m"
         if getattr(self, "_override_npz", None) and 60_000_000 <= n_p <= 98_000_000:
             return "a2-80m-bpe"
         if self.pg.spec.L >= 2048:
             return "bigger-lily-202m"
         return "big-lily-104m"
 
+    def _calibrate_positional_horizon_unlocked(self) -> int:
+        """Measure per-64-token positional slab NLL so newly HyperCloned checkpoints (`small_L -> big_L`)
+        never feed inference tokens into untrained extended positional slots (`P[small_L:]`), while
+        automatically unlocking `192 -> 256 -> ... -> big_L` as DiLoCo rounds train those positions!
+        """
+        spec_L = int(self.pg.spec.L)
+        if spec_L <= 128:
+            return spec_L
+        try:
+            from emergent_inference.upscale_incontext import forward_bpe_sel_numpy
+            probe_dialogue = (
+                '"Hello Lily! What do you like to play outside today?" asked Sam.\n'
+                '"I like to play catch with my red ball in the sunny yard!" said Lily.\n'
+                '"That sounds fun! Can we build a tall castle in the sandbox too?" asked Sam.\n'
+                '"Yes, let us scoop warm sand and put a bright leaf flag on top." said Lily.\n'
+            ) * 10
+            probe_Len = min(spec_L, 512)
+            ids = self.pg.tokenizer.encode(probe_dialogue)[:probe_Len]
+            if len(ids) < 160:
+                return spec_L
+            X = np.asarray(ids[:-1], dtype=np.int64)[None, :]
+            Y = np.asarray(ids[1:], dtype=np.int64)
+            logits = forward_bpe_sel_numpy(self.pg.params, X, dtype=np.float32)[0]
+            mx = np.max(logits, axis=-1, keepdims=True)
+            lse = mx[:, 0] + np.log(np.sum(np.exp(logits - mx), axis=-1))
+            nll = lse - logits[np.arange(len(Y)), Y]
+            nll_base = float(np.mean(nll[8:128]))
+            thresh = min(3.15, nll_base * 1.32 + 0.35)
+            valid_L = 128
+            for start_p in range(128, len(Y) - 16, 64):
+                end_p = min(len(Y), start_p + 64)
+                slab_nll = float(np.mean(nll[start_p:end_p]))
+                if slab_nll <= thresh:
+                    valid_L = min(spec_L, start_p + 64)
+                else:
+                    break
+            if valid_L >= 512:
+                return spec_L
+            return valid_L
+        except Exception:
+            return spec_L
+
+    def _effective_inference_context_limit_unlocked(self) -> int:
+        cal = int(getattr(self, "_calibrated_context_L", 0) or 0)
+        spec_L = int(self.pg.spec.L)
+        return min(spec_L, max(128, cal)) if cal > 0 else spec_L
+
     def _select_params_and_limit(self, requested_model: str) -> Tuple[Dict[str, np.ndarray], int, str]:
         low = (requested_model or "").strip().lower()
         if low in ("lily-23m", "sam-23m", "lily", "sam") and self.pg.sam_params:
             s_L = int(self.pg.sam_params["posenc0.P"].shape[0])
             return self.pg.sam_params, s_L, "lily-23m"
-        return self.pg.params, int(self.pg.spec.L), self._canonical_model_id_unlocked()
+        return self.pg.params, self._effective_inference_context_limit_unlocked(), self._canonical_model_id_unlocked()
 
     def _discover_active_diloco_hub_dir_unlocked(self) -> Optional[Path]:
         active_ckpt = getattr(self, "_active_ckpt_path", None)
@@ -1065,6 +1115,7 @@ class BigBabyTalkKinderaEngine:
                 self._static_tensor_stats = {}
                 self._edit_anchors = {}
                 self._init_fixed_activation_buffers_unlocked()
+                self._calibrated_context_L = self._calibrate_positional_horizon_unlocked()
             return
         prev_mtime = self.pg.mac_mtime
         self.pg.maybe_hot_reload(force=False)
@@ -1078,6 +1129,7 @@ class BigBabyTalkKinderaEngine:
             self._static_tensor_stats = {}
             self._edit_anchors = {}
             self._init_fixed_activation_buffers_unlocked()
+            self._calibrated_context_L = self._calibrate_positional_horizon_unlocked()
 
     def _capture_probe_unlocked(self, prompt_str: str) -> np.ndarray:
         """Run exact 20-layer forward pass while recording per-layer residual, attention, and ReLU matrices."""
@@ -1329,13 +1381,14 @@ class BigBabyTalkKinderaEngine:
                     staged[k_clean] = np.ascontiguousarray(np.load(fh, allow_pickle=False), dtype=np.float32)
         if "embed0.Em" not in staged or "attn0.Wq" not in staged:
             raise ValueError(f"Invalid Selection Calculus checkpoint (missing embed0.Em/attn0.Wq): {cand}")
+        from emergent_inference.menagerie import SelBpeSpec
         nl = sum(1 for k in staged if k.startswith("attn") and k.endswith(".Wq"))
         v_sz, dm = staged["embed0.Em"].shape
         seq_l = staged["posenc0.P"].shape[0]
         nh, dk, _ = staged["attn0.Wq"].shape
         dh = staged["ffn0.W1"].shape[0]
         new_spec = SelBpeSpec(
-            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m"),
+            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("hypercloned_lily_382m" if dm == 1536 and nl == 13 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m")),
             L=int(seq_l),
             DM=int(dm),
             NH=int(nh),
@@ -1376,6 +1429,7 @@ class BigBabyTalkKinderaEngine:
             self._edit_anchors = {}
             self._shared_kv_decoders = {}
             self._init_fixed_activation_buffers_unlocked()
+            self._calibrated_context_L = self._calibrate_positional_horizon_unlocked()
             self._capture_probe_unlocked('"You are Lily, you like to play." said James.\n"')
         lock_ms = round((time.perf_counter() - t_lock) * 1000.0, 1)
         gc.collect()
@@ -2930,14 +2984,16 @@ class BigBabyTalkKinderaEngine:
         with self._lock:
             if not getattr(self, "_override_npz", None):
                 self.pg.maybe_hot_reload(force=False)
-            is_biggest = self.pg.active_param_count() >= 500_000_000
+            n_p = self.pg.active_param_count()
+            persona = "Biggest-Lily" if n_p >= 500_000_000 else ("Hyper-Lily" if n_p >= 300_000_000 else self.pg.persona_title())
             return {
                 "status": "ok",
                 "provider": "bigbabytalk",
-                "persona": "Biggest-Lily" if is_biggest else self.pg.persona_title(),
+                "persona": persona,
                 "active_model": self._canonical_model_id_unlocked(),
                 "parameters": self.pg.active_param_count(),
                 "context_tokens": int(self.pg.spec.L),
+                "active_inference_context_tokens": int(self._effective_inference_context_limit_unlocked()),
                 "context_chars_approx": int(self.pg.spec.L * 4),
                 "layers": int(self.pg.spec.NL),
                 "checkpoint_path": str(getattr(self, "_active_ckpt_path", None) or self.pg.mac_npz),
@@ -3247,7 +3303,7 @@ class BigBabyTalkKinderaEngine:
             combined_evicted = f"{evicted_msg_text}\n{extra_evicted}".strip()
             if getattr(self, "_auto_sleep_enabled", True) and combined_evicted:
                 self._consolidate_evicted_text_unlocked(combined_evicted, reason="chat_kv_window_slide")
-            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily", "a2-80m")) and self._last_nf is None:
+            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily", "a2-80m", "hyper-lily")) and self._last_nf is None:
                 last_turn_probe = prompt_str.strip().split("\n")[-2:]
                 self._capture_probe_unlocked("\n".join(last_turn_probe) or prompt_str)
             ctx_ids = all_prompt_ids[-max_ctx_keep:]
@@ -3482,7 +3538,7 @@ class BigBabyTalkKinderaEngine:
                     best_has_words = cand_has_words
 
             out_text_joined = "".join(best_pieces)
-            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily", "a2-80m")):
+            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily", "a2-80m", "hyper-lily")):
                 # Update live activation & attention maps so `_last_nf` always matches the exact context!
                 tail_lines = prompt_str.strip().split("\n")[-2:]
                 live_turn_full = (
