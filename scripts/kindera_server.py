@@ -576,33 +576,47 @@ class BigBabyTalkKinderaEngine:
         self._last_auto_sleep_info = info
         return info
 
+    def _clear_kv_and_activation_caches_unlocked(self, *, kind: str, message: str) -> None:
+        """Zero in-memory KV/activation buffers, recent-turn bigram cache, and context window snapshot."""
+        if hasattr(self, "_recent_assistant_replies") and isinstance(self._recent_assistant_replies, list):
+            self._recent_assistant_replies.clear()
+        self._last_gen_ids = []
+        self._last_nf = None
+        self._last_ffn_act = None
+        self._prev_live_act_tensors = {}
+        bufs = getattr(self, "_live_act_buffers", None)
+        if isinstance(bufs, dict):
+            for arr in bufs.values():
+                if isinstance(arr, np.ndarray):
+                    arr.fill(0.0)
+        self._record_context_snapshot_unlocked(
+            kind=kind,
+            model=self._canonical_model_id_unlocked(),
+            context_limit=int(self.pg.spec.L),
+            tight_kv=0,
+            raw_prompt="",
+            ctx_ids=[],
+            out_ids=[],
+            messages=[{"role": "system", "content": message}],
+            output_text="",
+            temperature=0.0,
+            top_p=1.0,
+            max_new_tokens=0,
+            scored_options=None,
+            untrimmed_count=0,
+        )
+
     def flush_kv_window(self, reason: str = "manual_flush_kv") -> Dict[str, Any]:
-        """Explicitly flush the active short-term KV context snapshot without forcing sleep or altering weights."""
+        """Explicitly flush the active short-term KV context & activation caches without forcing sleep or altering weights."""
         with self._lock:
-            self._record_context_snapshot_unlocked(
+            self._clear_kv_and_activation_caches_unlocked(
                 kind=f"kv_context_flush:{reason}",
-                model=self._canonical_model_id_unlocked(),
-                context_limit=int(self.pg.spec.L),
-                tight_kv=0,
-                raw_prompt="",
-                ctx_ids=[],
-                out_ids=[],
-                messages=[
-                    {
-                        "role": "system",
-                        "content": f"🧹 KV Window Flushed ({reason}) — short-term working prompt context cleared to 0 active KV tokens.",
-                    }
-                ],
-                output_text="",
-                temperature=0.0,
-                top_p=1.0,
-                max_new_tokens=0,
-                scored_options=None,
-                untrimmed_count=0,
+                message=f"🧹 KV Cache & Window Flushed ({reason}) — short-term working prompt & KV activation caches cleared to 0 active tokens.",
             )
             return {
                 "ok": True,
                 "context_flushed": True,
+                "kv_cache_cleared": True,
                 "reason": reason,
                 "update_count": int(self._update_count),
             }
@@ -640,26 +654,9 @@ class BigBabyTalkKinderaEngine:
                     saved_disk = self._save_sleep_tensors_to_disk_unlocked()
                 if flush_kv:
                     did_flush_kv = True
-                    self._record_context_snapshot_unlocked(
+                    self._clear_kv_and_activation_caches_unlocked(
                         kind=f"sleep_context_flush:{reason}",
-                        model=self._canonical_model_id_unlocked(),
-                        context_limit=int(self.pg.spec.L),
-                        tight_kv=0,
-                        raw_prompt="",
-                        ctx_ids=[],
-                        out_ids=[],
-                        messages=[
-                            {
-                                "role": "system",
-                                "content": f"🌙 Sleep Consolidation + KV Flush ({reason}) — consolidated into weights & flushed to 0 active KV tokens.",
-                            }
-                        ],
-                        output_text="",
-                        temperature=0.0,
-                        top_p=1.0,
-                        max_new_tokens=0,
-                        scored_options=None,
-                        untrimmed_count=0,
+                        message=f"🌙 Sleep Consolidation + KV Cache Clear ({reason}) — consolidated into weights & cleared KV/activation caches to 0 active tokens.",
                     )
                 gc.collect()
             return {
