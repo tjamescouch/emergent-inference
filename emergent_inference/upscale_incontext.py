@@ -146,6 +146,8 @@ def upscale_kid_bpe_params(
     new_L: int = 512,
     extra_interleaved_layers: int = 2,
     perturb_scale: float = 0.008,
+    relative_perturb: bool = True,
+    relative_perturb_frac: float = 0.18,
     new_layer_init_scale: float = 0.015,
     seed: int = 2026,
     dtype=np.float32,
@@ -210,9 +212,15 @@ def upscale_kid_bpe_params(
             Wv_s = np.asarray(small_params[f"attn{s_idx}.Wv"], dtype=np.float64)
             Wo_s = np.asarray(small_params[f"attn{s_idx}.Wo"], dtype=np.float64)
 
+            def _eff_sigma(W_arr: np.ndarray) -> float:
+                if not relative_perturb:
+                    return float(perturb_scale)
+                return max(float(perturb_scale), float(relative_perturb_frac) * float(np.std(W_arr)))
+
             def _split_in_heads(W_h: np.ndarray) -> np.ndarray:
-                d_a = rng.normal(0.0, perturb_scale, size=W_h.shape)
-                d_b = rng.normal(0.0, perturb_scale, size=W_h.shape)
+                sig = _eff_sigma(W_h)
+                d_a = rng.normal(0.0, sig, size=W_h.shape)
+                d_b = rng.normal(0.0, sig, size=W_h.shape)
                 twin_a = 0.5 * np.concatenate([W_h + d_a, W_h - d_a], axis=2)
                 twin_b = 0.5 * np.concatenate([W_h + d_b, W_h - d_b], axis=2)
                 return np.concatenate([twin_a, twin_b], axis=0)
@@ -221,8 +229,9 @@ def upscale_kid_bpe_params(
             big[f"attn{b_idx}.Wk"] = _split_in_heads(Wk_s)
             big[f"attn{b_idx}.Wv"] = _split_in_heads(Wv_s)
 
-            gamma_o = rng.normal(0.0, perturb_scale, size=Wo_s.shape)
-            eta_o = rng.normal(0.0, perturb_scale, size=Wo_s.shape)
+            sig_wo = _eff_sigma(Wo_s)
+            gamma_o = rng.normal(0.0, sig_wo, size=Wo_s.shape)
+            eta_o = rng.normal(0.0, sig_wo, size=Wo_s.shape)
             wo_twin_a = 0.5 * np.concatenate([Wo_s + gamma_o, Wo_s + eta_o], axis=1)
             wo_twin_b = 0.5 * np.concatenate([Wo_s - gamma_o, Wo_s - eta_o], axis=1)
             big[f"attn{b_idx}.Wo"] = np.concatenate([wo_twin_a, wo_twin_b], axis=0)
@@ -233,15 +242,17 @@ def upscale_kid_bpe_params(
             W2_s = np.asarray(small_params[f"ffn{s_idx}.W2"], dtype=np.float64)
             b2_s = np.asarray(small_params[f"ffn{s_idx}.b2"], dtype=np.float64)
 
-            d1_a = rng.normal(0.0, perturb_scale, size=W1_s.shape)
-            d1_b = rng.normal(0.0, perturb_scale, size=W1_s.shape)
+            sig_w1 = _eff_sigma(W1_s)
+            d1_a = rng.normal(0.0, sig_w1, size=W1_s.shape)
+            d1_b = rng.normal(0.0, sig_w1, size=W1_s.shape)
             w1_top = 0.5 * np.concatenate([W1_s + d1_a, W1_s - d1_a], axis=1)
             w1_bot = 0.5 * np.concatenate([W1_s + d1_b, W1_s - d1_b], axis=1)
             big[f"ffn{b_idx}.W1"] = np.concatenate([w1_top, w1_bot], axis=0)
             big[f"ffn{b_idx}.b1"] = np.concatenate([b1_s, b1_s], axis=0)
 
-            g2 = rng.normal(0.0, perturb_scale, size=W2_s.shape)
-            e2 = rng.normal(0.0, perturb_scale, size=W2_s.shape)
+            sig_w2 = _eff_sigma(W2_s)
+            g2 = rng.normal(0.0, sig_w2, size=W2_s.shape)
+            e2 = rng.normal(0.0, sig_w2, size=W2_s.shape)
             w2_left = 0.5 * np.concatenate([W2_s + g2, W2_s + e2], axis=0)
             w2_right = 0.5 * np.concatenate([W2_s - g2, W2_s - e2], axis=0)
             big[f"ffn{b_idx}.W2"] = np.concatenate([w2_left, w2_right], axis=1)
@@ -251,7 +262,8 @@ def upscale_kid_bpe_params(
 
     # 4. Output LM Head (`out0.Wo[V, 2*DM]`):
     Wo_out_s = np.asarray(small_params["out0.Wo"], dtype=np.float64)
-    d_out = rng.normal(0.0, perturb_scale, size=Wo_out_s.shape)
+    sig_out = max(float(perturb_scale), float(relative_perturb_frac) * float(np.std(Wo_out_s))) if relative_perturb else float(perturb_scale)
+    d_out = rng.normal(0.0, sig_out, size=Wo_out_s.shape)
     big["out0.Wo"] = 0.5 * np.concatenate([Wo_out_s + d_out, Wo_out_s - d_out], axis=1)
 
     # Verify exact float64 Step-0 parity on a deterministic probe sequence!
