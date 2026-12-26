@@ -163,7 +163,7 @@ def _format_kindera_messages_with_eviction(
 
     lead_cue = '"' if len(turns) == 0 else 'Lily said, "'
     cur = f'"{pending_user}" {pending_verb} {speaker_name}.\n{lead_cue}'
-    budget = max(128, int(context_limit) - int(reserve_new_tokens) - 8)
+    budget = max(32, int(context_limit) - int(reserve_new_tokens) - 4)
     used = len(encode_fn(cur))
     kept: List[str] = []
     evicted: List[str] = []
@@ -284,7 +284,7 @@ class BigBabyTalkKinderaEngine:
         self.pg.params = loaded
         self.pg.critic_params = loaded
         self.pg.spec = SelBpeSpec(
-            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else "bigger_lily_202m",
+            name="biggest_lily_943m" if nl >= 24 and dm >= 1792 else ("a2_80m_bpe" if dm == 768 and nl == 11 else "bigger_lily_202m"),
             L=int(seq_l),
             DM=int(dm),
             NH=int(nh),
@@ -336,8 +336,11 @@ class BigBabyTalkKinderaEngine:
         self._live_act_tensors = views
 
     def _canonical_model_id_unlocked(self) -> str:
-        if getattr(self, "_override_npz", None) and self.pg.active_param_count() >= 500_000_000:
+        n_p = self.pg.active_param_count()
+        if getattr(self, "_override_npz", None) and n_p >= 500_000_000:
             return "biggest-lily-943m"
+        if getattr(self, "_override_npz", None) and 60_000_000 <= n_p <= 98_000_000:
+            return "a2-80m-bpe"
         if self.pg.spec.L >= 2048:
             return "bigger-lily-202m"
         return "big-lily-104m"
@@ -2688,7 +2691,7 @@ class BigBabyTalkKinderaEngine:
             combined_evicted = f"{evicted_msg_text}\n{extra_evicted}".strip()
             if getattr(self, "_auto_sleep_enabled", True) and combined_evicted:
                 self._consolidate_evicted_text_unlocked(combined_evicted, reason="chat_kv_window_slide")
-            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily")) and self._last_nf is None:
+            if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily", "a2-80m")) and self._last_nf is None:
                 last_turn_probe = prompt_str.strip().split("\n")[-2:]
                 self._capture_probe_unlocked("\n".join(last_turn_probe) or prompt_str)
             ctx_ids = all_prompt_ids[-max_ctx_keep:]
