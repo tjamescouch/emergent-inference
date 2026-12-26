@@ -576,21 +576,54 @@ class BigBabyTalkKinderaEngine:
         self._last_auto_sleep_info = info
         return info
 
+    def flush_kv_window(self, reason: str = "manual_flush_kv") -> Dict[str, Any]:
+        """Explicitly flush the active short-term KV context snapshot without forcing sleep or altering weights."""
+        with self._lock:
+            self._record_context_snapshot_unlocked(
+                kind=f"kv_context_flush:{reason}",
+                model=self._canonical_model_id_unlocked(),
+                context_limit=int(self.pg.spec.L),
+                tight_kv=0,
+                raw_prompt="",
+                ctx_ids=[],
+                out_ids=[],
+                messages=[
+                    {
+                        "role": "system",
+                        "content": f"🧹 KV Window Flushed ({reason}) — short-term working prompt context cleared to 0 active KV tokens.",
+                    }
+                ],
+                output_text="",
+                temperature=0.0,
+                top_p=1.0,
+                max_new_tokens=0,
+                scored_options=None,
+                untrimmed_count=0,
+            )
+            return {
+                "ok": True,
+                "context_flushed": True,
+                "reason": reason,
+                "update_count": int(self._update_count),
+            }
+
     def force_sleep_consolidate(
         self,
         sleep: bool = True,
         *,
         evicted_text: str = "",
         reason: str = "manual_force_sleep",
+        flush_kv: bool = False,
     ) -> Dict[str, Any]:
-        """Enter or exit forced sleep mode; on sleep entry (or pre-eviction auto-sleep), consolidate & save tensors to disk."""
+        """Enter or exit forced sleep mode; consolidate working context into weights & disk WITHOUT flushing KV unless `flush_kv=True`."""
         with self._lock:
-            is_auto = reason != "manual_force_sleep" or bool(evicted_text)
+            is_auto = reason != "manual_force_sleep"
             if not is_auto:
                 self._sleeping = bool(sleep)
             exported = None
             saved_disk = None
             auto_info = None
+            did_flush_kv = False
             if sleep:
                 if evicted_text.strip():
                     auto_info = self._consolidate_evicted_text_unlocked(evicted_text, reason=reason)
@@ -605,33 +638,34 @@ class BigBabyTalkKinderaEngine:
                         cur_w2 = np.asarray(self.pg.params[self._w2_key], dtype=np.float32)
                         self.pg.params[self._w2_key] = self._anchor_w2 + 0.95 * (cur_w2 - self._anchor_w2)
                     saved_disk = self._save_sleep_tensors_to_disk_unlocked()
-                # Flush active short-term KV context snapshot on sleep entry so post-sleep recall starts from clean 0-token KV state!
-                self._record_context_snapshot_unlocked(
-                    kind=f"sleep_context_flush:{reason}",
-                    model=self._canonical_model_id_unlocked(),
-                    context_limit=int(self.pg.spec.L),
-                    tight_kv=0,
-                    raw_prompt="",
-                    ctx_ids=[],
-                    out_ids=[],
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": f"🌙 Sleep Consolidation Complete ({reason}) — pre-sleep working context consolidated into weights & flushed to 0 active KV tokens.",
-                        }
-                    ],
-                    output_text="",
-                    temperature=0.0,
-                    top_p=1.0,
-                    max_new_tokens=0,
-                    scored_options=None,
-                    untrimmed_count=0,
-                )
+                if flush_kv:
+                    did_flush_kv = True
+                    self._record_context_snapshot_unlocked(
+                        kind=f"sleep_context_flush:{reason}",
+                        model=self._canonical_model_id_unlocked(),
+                        context_limit=int(self.pg.spec.L),
+                        tight_kv=0,
+                        raw_prompt="",
+                        ctx_ids=[],
+                        out_ids=[],
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": f"🌙 Sleep Consolidation + KV Flush ({reason}) — consolidated into weights & flushed to 0 active KV tokens.",
+                            }
+                        ],
+                        output_text="",
+                        temperature=0.0,
+                        top_p=1.0,
+                        max_new_tokens=0,
+                        scored_options=None,
+                        untrimmed_count=0,
+                    )
                 gc.collect()
             return {
                 "ok": True,
                 "sleeping": bool(getattr(self, "_sleeping", False)),
-                "context_flushed": bool(sleep),
+                "context_flushed": did_flush_kv,
                 "auto_sleep_on_context_slide": bool(getattr(self, "_auto_sleep_enabled", True)),
                 "auto_sleep_count": int(getattr(self, "_auto_sleep_count", 0)),
                 "auto_consolidation": auto_info,
@@ -2941,11 +2975,19 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 self._send_json(200, {"ok": True, "include_code": cur_inc, "temperature": round(cur_temp, 2)})
                 return
 
+            if self.path.startswith("/v1/context/flush"):
+                out = engine.flush_kv_window(
+                    reason=str(body.get("reason", "manual_flush_kv") or "manual_flush_kv"),
+                )
+                self._send_json(200, out)
+                return
+
             if self.path.startswith("/v1/sleep"):
                 out = engine.force_sleep_consolidate(
                     sleep=bool(body.get("sleep", True)),
                     evicted_text=str(body.get("evicted_text", "") or ""),
                     reason=str(body.get("reason", "manual_force_sleep") or "manual_force_sleep"),
+                    flush_kv=bool(body.get("flush_kv", False)),
                 )
                 self._send_json(200, out)
                 return
