@@ -123,7 +123,21 @@ def _format_kindera_messages_with_eviction(
         else:
             content = str(raw_content or "").strip()
         if content:
-            content = content.encode("utf-8", errors="replace").decode("utf-8")
+            content = (
+                content.encode("utf-8", errors="replace")
+                .decode("utf-8")
+                .replace("\ufffd", "")
+                .replace("—", ", ")
+                .replace("–", "-")
+                .replace("·", ",")
+                .replace("“", "'")
+                .replace("”", "'")
+                .replace("‘", "'")
+                .replace("’", "'")
+                .replace('"', "'")
+            )
+            content = re.sub(r"[^\x09\x0a\x20-\x7e]", " ", content)
+            content = re.sub(r"\s+", " ", content).strip()
 
         if role == "system":
             if content:
@@ -766,7 +780,13 @@ class BigBabyTalkKinderaEngine:
 
     def _consolidate_evicted_text_unlocked(self, evicted_text: str, reason: str = "context_slide") -> Optional[Dict[str, Any]]:
         """Distill working/evicted context into synaptic weights (`ffn{NL-1}.W2` + `out0.Wo`), DiLoCo inbox, and disk!"""
-        clean_ev = (evicted_text or "").encode("utf-8", errors="replace").decode("utf-8").strip()
+        clean_ev = (
+            (evicted_text or "")
+            .encode("utf-8", errors="replace")
+            .decode("utf-8")
+            .replace("\ufffd", "")
+        )
+        clean_ev = re.sub(r"[^\x09\x0a\x20-\x7e]", " ", clean_ev).strip()
         if not clean_ev:
             return None
         import hashlib
@@ -1161,6 +1181,9 @@ class BigBabyTalkKinderaEngine:
         inv_sqrt_dk = np.float32(1.0 / (dk ** 0.5))
 
         h = Em[ids] + P[:T]
+        somatic_vec = self._current_somatic_layer0_vec_unlocked(dm)
+        if somatic_vec is not None:
+            h = h + somatic_vec
         tail_t = min(T, MAX_ACT_SEQ_TOKENS)
         bufs = getattr(self, "_live_act_buffers", None)
         if not bufs or bufs["act0.embed"].shape[1] != dm:
@@ -1365,8 +1388,28 @@ class BigBabyTalkKinderaEngine:
             "rl_eval": self._rl_eval_snapshot_unlocked(),
             "top_tokens": top_tokens,
             "motor_readout": self._predict_motor_unlocked(),
+            "proprio_readout": self._proprio_snapshot_unlocked(),
             "timestamp_ms": int(time.time() * 1000),
         }
+
+    _PROPRIO_CHANNEL_KEYS = (
+        "breath_rate",
+        "spine_lean",
+        "hip_shift",
+        "head_pitch",
+        "head_roll",
+        "head_yaw",
+        "gaze_horiz",
+        "gaze_vert",
+        "left_elbow",
+        "right_elbow",
+        "left_palm_open",
+        "right_palm_open",
+        "mouth_open",
+        "motor_pred_error",
+        "thought_soliloquy",
+        "speaking_active",
+    )
 
     _MOTOR_GESTURE_KEYS = (
         "hold_still",
@@ -1374,6 +1417,10 @@ class BigBabyTalkKinderaEngine:
         "raise_left_hand",
         "raise_both_arms",
         "wave_right_hand",
+        "think_chin",
+        "open_palms",
+        "lean_in",
+        "shrug_uncertain",
         "hands_down",
         "nod_yes",
         "shake_no",
@@ -1419,6 +1466,10 @@ class BigBabyTalkKinderaEngine:
             "raise_left_hand": (["left", "left", "left", "hand", "raise", "lift"], ["right", "both", "down", "still"]),
             "raise_both_arms": (["both", "both", "arms", "arms", "hands", "high", "hooray", "sky"], ["down", "still"]),
             "wave_right_hand": (["wave", "wave", "waving", "hello", "hi", "goodbye", "greet"], ["still", "down"]),
+            "think_chin": (["think", "thinking", "ponder", "chin", "quiet", "wonder", "hmm"], ["wave", "shout"]),
+            "open_palms": (["open", "palms", "hands", "welcome", "explain", "share"], ["freeze", "closed"]),
+            "lean_in": (["lean", "forward", "close", "listen", "attentive", "curious"], ["back", "away"]),
+            "shrug_uncertain": (["shrug", "maybe", "unsure", "uncertain", "wonder", "perhaps"], ["sure", "certain"]),
             "hands_down": (["down", "down", "sides", "lower", "drop", "relax"], ["raise", "high", "up", "wave"]),
             "nod_yes": (["nod", "nod", "nodding", "yes", "yes", "agree", "sure"], ["no", "shake", "never"]),
             "shake_no": (["shake", "shake", "shaking", "no", "no", "never", "nope"], ["yes", "nod", "agree"]),
@@ -1521,6 +1572,170 @@ class BigBabyTalkKinderaEngine:
                 self._last_mech["motor_readout"] = mr
             return {"ok": True, "trained": trained, "motor_readout": mr}
 
+    def _ensure_proprio_heads_unlocked(self) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Initialize or retrieve learned Layer-0 afferent projection `proprio0.Wp` `[16, dm]` and forward predictor `proprio0.Wf` `[16, dm]`."""
+        dm = int(self.pg.spec.DM)
+        v_sz = int(self.pg.spec.V)
+        p_cnt = len(self._PROPRIO_CHANNEL_KEYS)
+        em = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
+        mean_em_norm = getattr(self, "_cached_mean_em_norm", None)
+        if mean_em_norm is None or getattr(self, "_cached_mean_em_dm", 0) != dm:
+            sample_rows = em[:: max(1, v_sz // 512)]
+            mean_em_norm = float(np.mean(np.linalg.norm(sample_rows, axis=1)))
+            self._cached_mean_em_norm = max(0.25, mean_em_norm)
+            self._cached_mean_em_dm = dm
+        mean_em_norm = float(self._cached_mean_em_norm)
+
+        wp = self.pg.params.get("proprio0.Wp")
+        wf = self.pg.params.get("proprio0.Wf")
+        if wp is not None and wf is not None and tuple(wp.shape) == (p_cnt, dm) and tuple(wf.shape) == (p_cnt, dm):
+            return wp, wf, mean_em_norm
+
+        tok = self.pg.tokenizer
+
+        def _sem_dir(words: Sequence[str]) -> np.ndarray:
+            acc = np.zeros((dm,), dtype=np.float32)
+            cnt = 0
+            for w in words:
+                for variant in (f" {w}", w):
+                    ids = tok.encode(variant)
+                    for tid_raw in ids:
+                        v = em[int(tid_raw) % v_sz]
+                        acc += v / max(1e-8, float(np.linalg.norm(v)))
+                        cnt += 1
+            if cnt == 0 or float(np.linalg.norm(acc)) < 1e-8:
+                rng = np.random.default_rng(1729)
+                acc = rng.standard_normal((dm,)).astype(np.float32)
+            return (acc / max(1e-8, float(np.linalg.norm(acc)))).astype(np.float32)
+
+        channel_lex = {
+            "breath_rate": ("breath", "breathing", "lungs", "calm"),
+            "spine_lean": ("lean", "forward", "posture", "spine"),
+            "hip_shift": ("balance", "hips", "stance", "steady"),
+            "head_pitch": ("nod", "chin", "look", "down"),
+            "head_roll": ("tilt", "curious", "head", "wonder"),
+            "head_yaw": ("turn", "look", "side", "glance"),
+            "gaze_horiz": ("eyes", "gaze", "watch", "side"),
+            "gaze_vert": ("eyes", "look", "up", "sky"),
+            "left_elbow": ("left", "arm", "elbow", "hand"),
+            "right_elbow": ("right", "arm", "elbow", "hand"),
+            "left_palm_open": ("left", "palm", "fingers", "open"),
+            "right_palm_open": ("right", "palm", "fingers", "open"),
+            "mouth_open": ("voice", "speak", "mouth", "words"),
+            "motor_pred_error": ("move", "moving", "muscle", "effort"),
+            "thought_soliloquy": ("think", "quiet", "thought", "mind"),
+            "speaking_active": ("speak", "talking", "aloud", "voice"),
+        }
+        wp_rows = np.zeros((p_cnt, dm), dtype=np.float32)
+        for i, ck in enumerate(self._PROPRIO_CHANNEL_KEYS):
+            wp_rows[i] = _sem_dir(channel_lex[ck])
+        wp_rows -= np.mean(wp_rows, axis=0, keepdims=True)
+        # Scale each channel row so max L2 norm of `s @ Wp` stays gently inside ~5.5% of token embedding norm (zero grammar disruption!)
+        row_target_norm = 0.016 * mean_em_norm
+        for i in range(p_cnt):
+            wp_rows[i] *= row_target_norm / max(1e-8, float(np.linalg.norm(wp_rows[i])))
+        wp_mat = np.ascontiguousarray(wp_rows, dtype=np.float32)
+        # Initialize forward active-inference sensory predictor `Wf` (`tanh(Wf @ nf) -> s_hat`) from dual transpose
+        wf_mat = np.ascontiguousarray((wp_rows / max(1e-8, row_target_norm)) * 0.35, dtype=np.float32)
+        self.pg.params["proprio0.Wp"] = wp_mat
+        self.pg.params["proprio0.Wf"] = wf_mat
+        return wp_mat, wf_mat, mean_em_norm
+
+    def _current_somatic_layer0_vec_unlocked(self, dm: int) -> Optional[np.ndarray]:
+        sp = getattr(self, "_live_spindle_vec", None)
+        if sp is None:
+            return None
+        ts = float(getattr(self, "_live_spindle_ts", 0.0))
+        if time.time() - ts > 30.0:
+            return None
+        wp, _, mean_em_norm = self._ensure_proprio_heads_unlocked()
+        if wp.shape[1] != dm or sp.shape[0] != wp.shape[0]:
+            return None
+        raw_v = (sp @ wp).astype(np.float32)
+        # Hard norm cap at 6.5% of mean token embedding norm so somatic feeling modulates attention without ever corrupting syntax!
+        max_n = 0.065 * mean_em_norm
+        cur_n = float(np.linalg.norm(raw_v))
+        if cur_n > max_n and cur_n > 1e-8:
+            raw_v *= np.float32(max_n / cur_n)
+        return raw_v
+
+    def _proprio_snapshot_unlocked(self) -> Dict[str, Any]:
+        dm = int(self.pg.spec.DM)
+        wp, _, mean_em_norm = self._ensure_proprio_heads_unlocked()
+        sv = self._current_somatic_layer0_vec_unlocked(dm)
+        s_norm = float(np.linalg.norm(sv)) if sv is not None else 0.0
+        return {
+            "active": sv is not None,
+            "channels": len(self._PROPRIO_CHANNEL_KEYS),
+            "d_model": dm,
+            "wp_shape": list(wp.shape),
+            "somatic_vec_norm": round(s_norm, 5),
+            "rel_emb_pct": round(100.0 * s_norm / max(1e-8, mean_em_norm), 2),
+            "free_energy_mse": round(float(getattr(self, "_proprio_fe_mse", 0.0)), 5),
+            "updates": int(getattr(self, "_proprio_updates", 0)),
+            "posture": str(getattr(self, "_live_spindle_posture", "idle")),
+        }
+
+    def step_proprioception_pathway(
+        self,
+        spindle_vector: Sequence[float],
+        posture: str = "",
+        lr_f: float = 0.045,
+        lr_p: float = 0.0025,
+    ) -> Dict[str, Any]:
+        """Closed-loop active-inference update on `proprio0.Wf` & `proprio0.Wp` from live 16-DOF VRM muscle-spindle telemetry."""
+        p_cnt = len(self._PROPRIO_CHANNEL_KEYS)
+        arr = np.zeros((p_cnt,), dtype=np.float32)
+        for i, val in enumerate(list(spindle_vector or [])[:p_cnt]):
+            try:
+                arr[i] = float(np.clip(float(val), -1.0, 1.0))
+            except Exception:
+                arr[i] = 0.0
+        with self._lock:
+            dm = int(self.pg.spec.DM)
+            wp, wf, mean_em_norm = self._ensure_proprio_heads_unlocked()
+            self._live_spindle_vec = arr
+            self._live_spindle_ts = time.time()
+            if posture:
+                self._live_spindle_posture = str(posture)[:48]
+
+            nf_src = self._last_nf
+            if nf_src is not None and nf_src.shape[0] == dm:
+                nf_n = (nf_src / max(1e-6, float(np.linalg.norm(nf_src)))).astype(np.float32)
+                # Forward sensory prediction from deep cortical hidden state -> predicted 16-channel muscle spindles
+                pre_act = wf @ nf_n
+                s_hat = np.tanh(pre_act).astype(np.float32)
+                err = (arr - s_hat).astype(np.float32)
+                fe_mse = float(np.mean(err * err))
+                self._proprio_fe_mse = fe_mse
+                # 1. Update forward sensory model `Wf` to minimize active-inference sensory surprise `||s - tanh(Wf @ nf)||^2`
+                grad_f = (err * (1.0 - s_hat * s_hat) * float(lr_f)).astype(np.float32)
+                wf += grad_f[:, None] * nf_n[None, :]
+                np.clip(wf, -2.5, 2.5, out=wf)
+                # 2. Update Layer-0 afferent projection `Wp` via bounded predictive-coding alignment (`err x nf`)
+                wp += (err * float(lr_p) * (0.016 * mean_em_norm))[:, None] * nf_n[None, :]
+                row_cap = 0.024 * mean_em_norm
+                row_norms = np.linalg.norm(wp, axis=1, keepdims=True)
+                scale_mask = np.minimum(1.0, row_cap / np.maximum(1e-8, row_norms)).astype(np.float32)
+                wp *= scale_mask
+                self._proprio_updates = int(getattr(self, "_proprio_updates", 0)) + 1
+                self._static_tensor_stats.pop("proprio0.Wp", None)
+                self._static_tensor_stats.pop("proprio0.Wf", None)
+
+            # Propagate live continuous Layer-0 somatic vector into active KV-cache decoder slots immediately!
+            sv = self._current_somatic_layer0_vec_unlocked(dm)
+            decs = getattr(self, "_shared_kv_decoders", None)
+            if isinstance(decs, dict):
+                for slot_list in decs.values():
+                    if isinstance(slot_list, list):
+                        for sl in slot_list:
+                            sl.set_somatic_bias(sv)
+
+            snap = self._proprio_snapshot_unlocked()
+            if self._last_mech:
+                self._last_mech["proprio_readout"] = snap
+            return {"ok": True, "proprio_readout": snap}
+
     def hot_swap_checkpoint(self, npz_path_str: str) -> Dict[str, Any]:
         """Zero-downtime off-lock checkpoint staging + <2 ms atomic pointer swap!
 
@@ -1572,6 +1787,12 @@ class BigBabyTalkKinderaEngine:
         # 2. Acquire lock ONLY for the <2 ms atomic pointer swap!
         t_lock = time.perf_counter()
         with self._lock:
+            # Preserve learned sensorimotor / proprioceptive heads (`proprio0.Wp`, `proprio0.Wf`, `motor0.Wm`) across same-DM hot swaps!
+            for keep_k in ("proprio0.Wp", "proprio0.Wf", "motor0.Wm"):
+                old_t = self.pg.params.get(keep_k)
+                if old_t is not None and old_t.ndim == 2 and old_t.shape[1] == int(dm) and keep_k not in staged:
+                    if keep_k != "motor0.Wm" or old_t.shape[0] == len(self._MOTOR_GESTURE_KEYS):
+                        staged[keep_k] = np.array(old_t, dtype=np.float32, copy=True)
             self._override_npz = cand
             self._active_ckpt_path = cand
             self._override_mtime = cand.stat().st_mtime
@@ -2534,8 +2755,26 @@ class BigBabyTalkKinderaEngine:
                 "diloco_staged": bool(diloco_staged),
             }
 
-    def revert_edited_weights(self, name: str = "", revert_all: bool = False) -> Dict[str, Any]:
-        """Revert a single CT-edited tensor (or all edited tensors) back to original checkpoint weights."""
+    def revert_edited_weights(self, name: str = "", revert_all: bool = False, reload_checkpoint: bool = False) -> Dict[str, Any]:
+        """Revert a single CT-edited tensor, all edited tensors, or hot-swap straight back to the clean on-disk `.npz` checkpoint."""
+        if (revert_all or not name) and reload_checkpoint and self._active_ckpt_path and self._active_ckpt_path.is_file():
+            with self._lock:
+                snap_npz, snap_meta = self._sleep_snapshot_paths_unlocked()
+                try:
+                    snap_npz.unlink(missing_ok=True)
+                    snap_meta.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                self._reset_rl_ledger_unlocked()
+            swapped = self.hot_swap_checkpoint(str(self._active_ckpt_path))
+            return {
+                "ok": True,
+                "reloaded_checkpoint": str(self._active_ckpt_path.name),
+                "parameters": swapped.get("parameters"),
+                "reverted": ["ALL_TENSORS"],
+                "edited_tensors": 0,
+                "update_count": 0,
+            }
         with self._lock:
             edit_anchors = getattr(self, "_edit_anchors", None) or {}
             reverted: List[str] = []
@@ -2549,6 +2788,13 @@ class BigBabyTalkKinderaEngine:
                         reverted.append(ek)
                     self._static_tensor_stats.pop(ek, None)
                 self._edit_anchors = {}
+                self._shared_kv_decoders = {}
+                snap_npz, snap_meta = self._sleep_snapshot_paths_unlocked()
+                try:
+                    snap_npz.unlink(missing_ok=True)
+                    snap_meta.unlink(missing_ok=True)
+                except Exception:
+                    pass
                 self._update_count = 0
                 self._running_path_energy = 0.0
                 self._running_path_length = 0.0
@@ -2856,6 +3102,9 @@ class BigBabyTalkKinderaEngine:
         inv_sqrt_dk = np.float32(1.0 / (dk ** 0.5))
 
         h = Em[ids] + P[:T]
+        somatic_vec = self._current_somatic_layer0_vec_unlocked(dm)
+        if somatic_vec is not None:
+            h = h + somatic_vec
         future = np.triu(np.ones((T, T), dtype=bool), 1)[None, :, :]
         span_mask = np.zeros((T,), dtype=bool)
         span_mask[span_start:span_end] = True
@@ -3984,6 +4233,9 @@ class BigBabyTalkKinderaEngine:
             for sl in slots[1:]:
                 sl.Wo_out = slots[0].Wo_out
                 sl.W2 = slots[0].W2
+        sv_now = self._current_somatic_layer0_vec_unlocked(slots[0].dm)
+        for sl in slots:
+            sl.set_somatic_bias(sv_now)
         if token_ids is not None:
             best_slot = max(slots, key=lambda sl: (sl.prefix_match_len(token_ids), -int(sl._cached_ids.shape[0])))
             return best_slot
@@ -4135,7 +4387,7 @@ class BigBabyTalkKinderaEngine:
         messages: Sequence[Dict[str, Any]],
         *,
         requested_model: str = "bigger-lily-202m",
-        max_new_tokens: int = 80,
+        max_new_tokens: int = 160,
         temperature: float = 0.40,
         top_p: float = 0.90,
         rep_penalty: float = 1.18,
@@ -4144,7 +4396,7 @@ class BigBabyTalkKinderaEngine:
         with self._lock:
             self._refresh_anchors_if_reloaded_unlocked()
             params, L, canonical_model = self._select_params_and_limit(requested_model)
-            cap_new = max(16, min(int(max_new_tokens or 80), min(128, L // 3)))
+            cap_new = max(16, min(int(max_new_tokens or 160), min(224, max(128, int(L * 0.45)))))
             prompt_str, evicted_msg_text = _format_kindera_messages_with_eviction(
                 messages,
                 self.pg.tokenizer.encode,
@@ -4154,17 +4406,46 @@ class BigBabyTalkKinderaEngine:
             tok = self.pg.tokenizer
             all_prompt_ids = tok.encode(prompt_str)
             evicted_msg_tok_n = len(tok.encode(evicted_msg_text)) if evicted_msg_text else 0
+            last_user_txt = ""
+            for m in reversed(messages):
+                if str(m.get("role", "")) == "user":
+                    last_user_txt = str(m.get("content", "") or "")
+                    break
+
+            is_auto_game_prompt = bool(
+                re.search(
+                    r"\[(Offer|Door|Exhibit|Fact|Answer note)|\b(Referee note:|Say one short|Hand and Brain|Four doors|Courtroom trial|Detective case|Game Theory)\b",
+                    last_user_txt,
+                    flags=re.I,
+                )
+            )
             max_ctx_keep = L - cap_new - 2
             extra_evicted = ""
             if len(all_prompt_ids) > max_ctx_keep:
                 extra_evicted = tok.decode(all_prompt_ids[: len(all_prompt_ids) - max_ctx_keep])
+                # Preserve initial persona / few-shot header (~160 tokens) so sliding windows don't chop mid-word without context!
+                keep_head = min(160, max_ctx_keep // 4)
+                keep_tail = max_ctx_keep - keep_head
+                ctx_ids = list(all_prompt_ids[:keep_head]) + list(all_prompt_ids[-keep_tail:])
+            else:
+                ctx_ids = list(all_prompt_ids)
+
             combined_evicted = f"{evicted_msg_text}\n{extra_evicted}".strip()
-            if getattr(self, "_auto_sleep_enabled", True) and combined_evicted:
-                self._consolidate_evicted_text_unlocked(combined_evicted, reason="chat_kv_window_slide")
+            if getattr(self, "_auto_sleep_enabled", True) and combined_evicted and not is_auto_game_prompt:
+                import hashlib as _hl
+                ev_hash = _hl.md5(combined_evicted.encode("utf-8", errors="ignore")).hexdigest()
+                seen_ev = getattr(self, "_seen_evicted_hashes", None)
+                if not isinstance(seen_ev, set):
+                    seen_ev = set()
+                    self._seen_evicted_hashes = seen_ev
+                if ev_hash not in seen_ev:
+                    if len(seen_ev) > 256:
+                        seen_ev.clear()
+                    seen_ev.add(ev_hash)
+                    self._consolidate_evicted_text_unlocked(combined_evicted, reason="chat_kv_window_slide")
             if canonical_model.startswith(("biggest-lily", "bigger-lily", "big-lily", "a2-80m", "hyper-lily")) and self._last_nf is None:
                 last_turn_probe = prompt_str.strip().split("\n")[-2:]
                 self._capture_probe_unlocked("\n".join(last_turn_probe) or prompt_str)
-            ctx_ids = all_prompt_ids[-max_ctx_keep:]
             prompt_tokens = len(ctx_ids)
             tight_seq = min(L, max(64, prompt_tokens + cap_new + 4))
 
@@ -4172,12 +4453,6 @@ class BigBabyTalkKinderaEngine:
             prefill_logits = dec.prefill_cached(ctx_ids)
             prefill_pos = int(dec.pos)
             rng = np.random.default_rng()
-
-            last_user_txt = ""
-            for m in reversed(messages):
-                if str(m.get("role", "")) == "user":
-                    last_user_txt = str(m.get("content", "") or "")
-                    break
 
             em_mat = np.asarray(params.get("embed0.Em", next(iter(params.values()))), dtype=np.float32)
             stop_words = {
@@ -4209,26 +4484,47 @@ class BigBabyTalkKinderaEngine:
             # Cross-turn self-repetition guard: collect prior assistant utterances & token bigrams so Lily doesn't repeat herself across turns!
             prior_asst_texts: List[str] = []
             prior_asst_bigrams: Dict[int, Dict[int, int]] = {}
+            prior_asst_openers: Dict[int, int] = {}
             if not is_echo_or_extract:
                 asst_msgs = [
                     str(m.get("content", "") or "").strip()
                     for m in messages
                     if str(m.get("role", "")) == "assistant" and str(m.get("content", "") or "").strip()
                 ]
-                # Skip initial 1-2 static persona/few-shot assistant examples when live dialogue turns exist
-                live_asst = asst_msgs[1:] if len(asst_msgs) >= 2 else []
-                for prev_a in live_asst[-4:]:
+                for prev_a in asst_msgs[-4:]:
                     low_pa = re.sub(r"\s+", " ", prev_a.lower()).strip()
                     if len(low_pa) >= 6:
                         prior_asst_texts.append(low_pa)
-                        pa_ids = list(tok.encode(" " + prev_a))
-                        for bi in range(len(pa_ids) - 1):
-                            t_a, t_b = int(pa_ids[bi]), int(pa_ids[bi + 1])
-                            sub_d = prior_asst_bigrams.setdefault(t_a, {})
-                            sub_d[t_b] = sub_d.get(t_b, 0) + 1
+                        for variant_pa in (prev_a, " " + prev_a):
+                            pa_ids = list(tok.encode(variant_pa))
+                            if pa_ids:
+                                prior_asst_openers[int(pa_ids[0])] = prior_asst_openers.get(int(pa_ids[0]), 0) + 1
+                            for bi in range(len(pa_ids) - 1):
+                                t_a, t_b = int(pa_ids[bi]), int(pa_ids[bi + 1])
+                                sub_d = prior_asst_bigrams.setdefault(t_a, {})
+                                sub_d[t_b] = sub_d.get(t_b, 0) + 1
 
             override_t = getattr(self, "_temperature_override", None)
             allow_code_gen = bool(getattr(self, "_corpus_include_code", False))
+            binary_ban_ids = getattr(self, "_cached_binary_ban_ids", None)
+            if binary_ban_ids is None:
+                v_sz_b = int(params["out0.Wo"].shape[0]) if "out0.Wo" in params else 4096
+                b_ban: List[int] = []
+                for tid_b in range(v_sz_b):
+                    try:
+                        bs = tok.decode([tid_b])
+                    except Exception:
+                        b_ban.append(tid_b)
+                        continue
+                    if (
+                        not bs
+                        or "\ufffd" in bs
+                        or any((ord(ch) < 32 and ch not in ("\n", "\t")) or ord(ch) == 127 for ch in bs)
+                    ):
+                        b_ban.append(tid_b)
+                binary_ban_ids = np.asarray(b_ban, dtype=np.int64)
+                self._cached_binary_ban_ids = binary_ban_ids
+
             code_ban_ids = getattr(self, "_cached_code_ban_ids", None)
             if code_ban_ids is None:
                 v_sz = int(params["out0.Wo"].shape[0]) if "out0.Wo" in params else 4096
@@ -4239,10 +4535,77 @@ class BigBabyTalkKinderaEngine:
                         p_s = tok.decode([tid_chk])
                     except Exception:
                         continue
-                    if any(ch in p_s for ch in ("`", "{", "}", "<", ">", ";", "_", "\\", "@")) or code_sub_re.search(p_s):
+                    if any(ch in p_s for ch in ("`", "{", "}", "<", ">", ";", "_", "\\", "@", "|", "~", "^", "\t")) or code_sub_re.search(p_s):
                         ban_list.append(tid_chk)
                 code_ban_ids = np.asarray(ban_list, dtype=np.int64)
                 self._cached_code_ban_ids = code_ban_ids
+
+            lex_cache = getattr(self, "_cached_bpe_lexicon_guards", None)
+            if lex_cache is None:
+                v_sz_l = int(params["out0.Wo"].shape[0]) if "out0.Wo" in params else 4096
+                words_set: set[str] = {
+                    "i", "a", "ok", "hi", "oh", "ah", "no", "so", "to", "go", "do", "we", "me", "my",
+                    "he", "be", "up", "in", "on", "at", "it", "is", "as", "or", "by", "of", "an", "am",
+                    "if", "us", "yes", "hey", "bye", "yay", "hmm", "mom", "dad", "sam", "lily", "james",
+                    "nana", "rose", "zork", "okay", "yeah", "nope", "goodbye", "hello",
+                }
+                for dp in ("/usr/share/dict/words", "/usr/share/dict/connectives"):
+                    if os.path.isfile(dp):
+                        try:
+                            with open(dp, "r", encoding="utf-8", errors="ignore") as fh:
+                                for ln_w in fh:
+                                    w_c = ln_w.strip().lower()
+                                    if w_c:
+                                        words_set.add(w_c)
+                        except Exception:
+                            pass
+                faker_p = REPO_ROOT.parent / "kindera" / "src" / "games" / "faker-names.txt"
+                supp_p = REPO_ROOT.parent / "kindera" / "src" / "games" / "supplemental-dictionary.txt"
+                for extra_p in (faker_p, supp_p):
+                    if extra_p.is_file():
+                        try:
+                            for ln_e in extra_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                                w_e = ln_e.strip().lower()
+                                if w_e and not w_e.startswith("#"):
+                                    words_set.add(w_e)
+                        except Exception:
+                            pass
+                prefixes_set: set[str] = set()
+                for w_item in words_set:
+                    if len(w_item) >= 3 and w_item.isalpha():
+                        for k_i in range(1, min(len(w_item), 14)):
+                            prefixes_set.add(w_item[:k_i])
+                bad_openers: List[int] = []
+                word_boundary_ids: List[int] = []
+                tok_str_table: List[str] = []
+                for tid_l in range(v_sz_l):
+                    try:
+                        ts = tok.decode([tid_l])
+                    except Exception:
+                        ts = ""
+                    tok_str_table.append(ts)
+                    if ts and (ts[0] in (" ", "\n", '"', ".", ",", "!", "?", ";", ":")):
+                        word_boundary_ids.append(tid_l)
+                    stripped = ts.lstrip(" ")
+                    m_lead = re.match(r"^([A-Za-z]+)", stripped)
+                    if m_lead:
+                        lead_w = m_lead.group(1).lower()
+                        # If token starts with lowercase letters without a leading space (mid-word suffix like 'drobe', 'aghet', 'uddenly')
+                        # or is neither a valid word nor a valid English word prefix, block it as an utterance opener!
+                        is_complete_tok = len(m_lead.group(1)) < len(stripped) and stripped[len(m_lead.group(1))] != "'"
+                        if (is_complete_tok and lead_w not in words_set) or (not is_complete_tok and lead_w not in words_set and lead_w not in prefixes_set):
+                            bad_openers.append(tid_l)
+                        elif not ts.startswith(" ") and ts[0].islower() and lead_w not in words_set:
+                            bad_openers.append(tid_l)
+                lex_cache = (
+                    words_set,
+                    prefixes_set,
+                    np.asarray(bad_openers, dtype=np.int64),
+                    np.asarray(word_boundary_ids, dtype=np.int64),
+                    tok_str_table,
+                )
+                self._cached_bpe_lexicon_guards = lex_cache
+            dict_words_set, dict_prefixes_set, bad_opener_arr, word_boundary_arr, _ = lex_cache
 
             prem_stop_arr = getattr(self, "_cached_premature_stop_arr", None)
             if prem_stop_arr is None:
@@ -4267,12 +4630,12 @@ class BigBabyTalkKinderaEngine:
                 [0.0]
                 if eff_temp <= 1e-4
                 else (
-                    [max(0.18, eff_temp * 0.55), min(0.42, eff_temp), min(0.60, eff_temp * 1.08)]
+                    [max(0.20, eff_temp * 0.60), min(0.42, eff_temp), min(0.56, max(0.48, eff_temp * 1.10))]
                     if (is_open_chat or prior_asst_texts or eff_temp >= 0.45)
-                    else [min(0.45, eff_temp)]
+                    else [min(0.42, eff_temp)]
                 )
             )
-            step_budget = min(cap_new, 42) if is_open_chat else cap_new
+            step_budget = cap_new
 
             best_score = -1e9
             best_pieces: List[str] = []
@@ -4295,22 +4658,47 @@ class BigBabyTalkKinderaEngine:
                     if dec.pos >= tight_seq:
                         break
                     lg = np.asarray(logits, dtype=np.float64).copy()
+                    if binary_ban_ids.size > 0:
+                        lg[binary_ban_ids] -= 25.0
                     if not allow_code_gen and code_ban_ids.size > 0:
                         lg[code_ban_ids] -= 11.0
                     # Anti-silence pre-speech guard: strongly inhibit premature quote/newline stop tokens until >=1 word character is emitted!
-                    if not has_spoken_alnum and prem_stop_arr.size > 0:
-                        lg[prem_stop_arr] -= 6.5
+                    if not has_spoken_alnum:
+                        if prem_stop_arr.size > 0:
+                            lg[prem_stop_arr] -= 6.5
+                        if bad_opener_arr.size > 0:
+                            lg[bad_opener_arr] -= 12.0
+                    elif pieces:
+                        # Prevent chopping incomplete BPE word prefixes ('banan', 'lollip', 'underst') with a premature space/stop!
+                        joined_so_far = "".join(pieces)
+                        m_tail_w = re.search(r"([A-Za-z']+)$", joined_so_far)
+                        if m_tail_w:
+                            cur_stem = m_tail_w.group(1).strip("'").lower()
+                            if (
+                                len(cur_stem) >= 2
+                                and cur_stem.isalpha()
+                                and cur_stem not in dict_words_set
+                                and not (cur_stem.endswith("s") and cur_stem[:-1] in dict_words_set)
+                                and not (cur_stem.endswith("ed") and (cur_stem[:-2] in dict_words_set or cur_stem[:-1] in dict_words_set))
+                                and not (cur_stem.endswith("ing") and (cur_stem[:-3] in dict_words_set or (cur_stem[:-3] + "e") in dict_words_set))
+                                and cur_stem in dict_prefixes_set
+                            ):
+                                lg[word_boundary_arr] -= 10.5
                     if eff_rep_penalty > 1.0 and seen:
                         recent = seen[-32:]
                         for tid in set(recent):
                             cnt = min(6, recent.count(tid))
                             pen = eff_rep_penalty ** cnt
                             lg[tid] = (lg[tid] / pen) if lg[tid] > 0 else (lg[tid] * pen)
+                    if not gen_ids and prior_asst_openers and cand_temp >= 0.40:
+                        for op_tid, op_cnt in prior_asst_openers.items():
+                            op_pen = 1.32 ** min(4, op_cnt)
+                            lg[op_tid] = (lg[op_tid] / op_pen) if lg[op_tid] > 0 else (lg[op_tid] * op_pen)
                     if gen_ids and prior_asst_bigrams:
                         nxt_counts = prior_asst_bigrams.get(gen_ids[-1])
                         if nxt_counts:
                             for n_tid, b_cnt in nxt_counts.items():
-                                b_pen = 1.24 ** min(4, b_cnt)
+                                b_pen = 1.48 ** min(4, b_cnt)
                                 lg[n_tid] = (lg[n_tid] / b_pen) if lg[n_tid] > 0 else (lg[n_tid] * b_pen)
                     base_probs = np.exp(lg - np.max(lg))
                     base_probs /= np.sum(base_probs)
@@ -4348,7 +4736,7 @@ class BigBabyTalkKinderaEngine:
                             has_spoken_alnum = True
                         if any(ch in piece for ch in (".", "!", "?")):
                             sent_endings += sum(piece.count(ch) for ch in (".", "!", "?"))
-                            if (is_echo_or_extract and sent_endings >= 1) or (is_open_chat and sent_endings >= 2):
+                            if (is_echo_or_extract and sent_endings >= 1) or (is_open_chat and sent_endings >= 4):
                                 break
                     if dec.pos < tight_seq:
                         logits = dec.step_token(nxt)
@@ -4378,18 +4766,32 @@ class BigBabyTalkKinderaEngine:
                 if prior_asst_texts and low_c:
                     import difflib as _dl
                     norm_c = re.sub(r"[^a-z0-9\s]", "", low_c).strip()
+                    words_c = norm_c.split()
                     for prev_pa in prior_asst_texts:
                         norm_pa = re.sub(r"[^a-z0-9\s]", "", prev_pa).strip()
+                        words_pa = norm_pa.split()
                         if norm_c and norm_pa:
                             ratio = _dl.SequenceMatcher(None, norm_c, norm_pa).ratio()
-                            if ratio >= 0.78:
-                                cross_turn_rep_pen += 3.6 * ratio
+                            if ratio >= 0.56:
+                                cross_turn_rep_pen += 4.5 * ratio
+                            if len(words_c) >= 4 and len(words_pa) >= 4 and words_c[:4] == words_pa[:4]:
+                                cross_turn_rep_pen += 3.8
                 code_drift_pen = (
                     6.5
                     if (not allow_code_gen and (self._looks_like_code_passage(cand_txt) or re.search(r"\b(sel|compile|compiles|pipeline|width|widths|embed|ffn)\b", low_c)))
                     else 0.0
                 )
-                score = mean_lp + sim_bonus + dyadic_bonus - storybook_pen - len_pen - cross_turn_rep_pen - code_drift_pen
+                oov_cand_pen = 0.0
+                for cw_m in re.findall(r"[A-Za-z]{2,}", low_c):
+                    if (
+                        cw_m not in dict_words_set
+                        and not (cw_m.endswith("s") and cw_m[:-1] in dict_words_set)
+                        and not (cw_m.endswith("ed") and (cw_m[:-2] in dict_words_set or cw_m[:-1] in dict_words_set))
+                        and not (cw_m.endswith("ing") and (cw_m[:-3] in dict_words_set or (cw_m[:-3] + "e") in dict_words_set))
+                        and not (cw_m.endswith("ly") and cw_m[:-2] in dict_words_set)
+                    ):
+                        oov_cand_pen += 3.5
+                score = mean_lp + sim_bonus + dyadic_bonus - storybook_pen - len_pen - cross_turn_rep_pen - code_drift_pen - oov_cand_pen
                 if (cand_has_words and not best_has_words) or (cand_has_words == best_has_words and (score > best_score or not best_gen_ids)):
                     best_score = score
                     best_pieces = pieces
@@ -4464,6 +4866,10 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             route = parsed.path
+            if route == "/v1/proprioception":
+                with engine._lock:
+                    self._send_json(200, {"ok": True, "proprio_readout": engine._proprio_snapshot_unlocked()})
+                return
             if route == "/v1/fast_readout":
                 qs_f = parse_qs(parsed.query)
                 ph = (qs_f.get("probe") or [""])[0].strip()
@@ -4607,6 +5013,14 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 })
                 return
 
+            if self.path.startswith("/v1/proprioception/step"):
+                out = engine.step_proprioception_pathway(
+                    spindle_vector=body.get("spindle_vector") or [],
+                    posture=str(body.get("posture", "") or ""),
+                )
+                self._send_json(200, out)
+                return
+
             if self.path.startswith("/v1/motor/step"):
                 out = engine.step_motor_pathway(
                     cue_text=str(body.get("cue_text", "") or ""),
@@ -4702,6 +5116,7 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                 out = engine.revert_edited_weights(
                     name=str(body.get("name", "")).strip(),
                     revert_all=bool(body.get("all", False)),
+                    reload_checkpoint=bool(body.get("reload_checkpoint", False)),
                 )
                 self._send_json(200, out)
                 return
@@ -4774,7 +5189,7 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
             stream = bool(body.get("stream", False))
             temp = float(body.get("temperature", 0.72))
             top_p = float(body.get("top_p", 0.90))
-            max_tok = int(body.get("max_tokens", 80) or 80)
+            max_tok = int(body.get("max_tokens", 160) or 160)
 
             model_id, prompt_tok, pieces_iter = engine.generate_tokens(
                 messages,

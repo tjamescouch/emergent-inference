@@ -1003,6 +1003,7 @@ class BpeSelKVCacheDecoder:
         self.v_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=dtype) for _ in range(self.nl)]
         self._cached_ids = np.empty((0,), dtype=np.int64)
         self.pos = 0
+        self.somatic_bias: np.ndarray | None = None
 
     def clone_kv_slot_sharing_weights(self) -> "BpeSelKVCacheDecoder":
         """Create a second KV-cache slot (e.g. Sam vs Lily prefix) sharing all 3.77 GB weight matrices zero-copy!"""
@@ -1031,7 +1032,25 @@ class BpeSelKVCacheDecoder:
         other.v_cache = [np.zeros((self.nh, self.max_seq, self.dk), dtype=self.dtype) for _ in range(self.nl)]
         other._cached_ids = np.empty((0,), dtype=np.int64)
         other.pos = 0
+        other.somatic_bias = self.somatic_bias
         return other
+
+    def set_somatic_bias(self, bias_vec: np.ndarray | None) -> None:
+        """Inject continuous Layer-0 afferent proprioceptive vector (`s @ proprio0.Wp`, shape `(dm,)`)."""
+        if bias_vec is None:
+            if self.somatic_bias is not None:
+                self.somatic_bias = None
+                self._cached_ids = np.empty((0,), dtype=np.int64)
+            return
+        bv = np.ascontiguousarray(bias_vec, dtype=self.dtype).ravel()
+        if bv.shape[0] != self.dm:
+            return
+        if self.somatic_bias is None or float(np.linalg.norm(bv - self.somatic_bias)) > 2.5e-3:
+            self.somatic_bias = bv
+            # Invalidate prefix cache when physical body state shifts meaningfully so Layer-0 KV reflects current sensation!
+            self._cached_ids = np.empty((0,), dtype=np.int64)
+        else:
+            self.somatic_bias = bv
 
     def prefix_match_len(self, token_ids: Sequence[int] | np.ndarray) -> int:
         ids = np.asarray(token_ids, dtype=np.int64).ravel()
@@ -1077,6 +1096,8 @@ class BpeSelKVCacheDecoder:
         M = T - P
         dt = self.dtype
         h = self.Em[ids[P:T]] + self.P[P:T]
+        if self.somatic_bias is not None:
+            h = h + self.somatic_bias
         future_m = np.triu(np.ones((M, T), dtype=bool), P + 1)[None, :, :]
         for b in range(self.nl):
             n1 = _layernorm_np(h)
@@ -1111,6 +1132,8 @@ class BpeSelKVCacheDecoder:
             raise ValueError(f"prefill length {T} outside [1, {self.P.shape[0]}]")
         dt = self.dtype
         h = self.Em[ids] + self.P[:T]
+        if self.somatic_bias is not None:
+            h = h + self.somatic_bias
         future = np.triu(np.ones((T, T), dtype=bool), 1)[None, :, :]
         for b in range(self.nl):
             n1 = _layernorm_np(h)
@@ -1141,6 +1164,8 @@ class BpeSelKVCacheDecoder:
             raise ValueError(f"step_token position {t} exceeds posenc limit {self.P.shape[0]}")
         dt = self.dtype
         h = self.Em[int(token_id)] + self.P[t]
+        if self.somatic_bias is not None:
+            h = h + self.somatic_bias
         for b in range(self.nl):
             n1 = _layernorm_np(h)
             q = (self.Wq_2d[b] @ n1).reshape(self.nh, self.dk)
