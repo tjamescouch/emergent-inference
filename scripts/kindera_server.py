@@ -38,6 +38,10 @@ for cand_bbt_root in (REPO_ROOT.parent / "bbt-modern-plays", REPO_ROOT.parent / 
 for cand_pkg_root in (REPO_ROOT, REPO_ROOT / "src"):
     if (cand_pkg_root / "emergent_inference").is_dir() and str(cand_pkg_root) not in sys.path:
         sys.path.insert(0, str(cand_pkg_root))
+for cand_hm_root in (REPO_ROOT.parent / "HeightMap", Path.home() / "dev" / "HeightMap"):
+    if (cand_hm_root / "heightmap").is_dir() and str(cand_hm_root) not in sys.path:
+        sys.path.insert(0, str(cand_hm_root))
+        break
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
@@ -284,6 +288,20 @@ class BigBabyTalkKinderaEngine:
         # Fixed-size preallocated 8.0 MiB float32 output scratch buffer (reused on every /v1/weights/slice call)
         self._fixed_slice_buf = np.empty((MAX_SLICE_VOXELS,), dtype="<f4")
         self._init_fixed_activation_buffers_unlocked()
+        self._world: Any = None
+        try:
+            from heightmap.world import HeightMapWorld
+            self._world = HeightMapWorld(samples=128, width=120.0)
+            patches0, _ = self._world.capture_retinal_rgbdh(observer="lily", grid_n=8, img_size=96)
+            self._live_retinal_vec = patches0.reshape(-1).astype(np.float32)
+            self._live_retinal_ts = time.time()
+            self._live_retinal_source = "heightmap_room"
+        except Exception as exc:
+            sys.stderr.write(f"[kindera-bbt] HeightMapWorld init warning: {exc}\n")
+            self._live_retinal_vec = None
+            self._live_retinal_ts = 0.0
+            self._live_retinal_source = "none"
+        self._ensure_vision_heads_unlocked()
         # Run a quick warm forward probe so `/v1/mech_interp` has real activations immediately on page load
         boot_probe = '"You are Lily, you like to play." said James.\n"'
         self._capture_probe_unlocked(boot_probe)
@@ -1389,6 +1407,7 @@ class BigBabyTalkKinderaEngine:
             "top_tokens": top_tokens,
             "motor_readout": self._predict_motor_unlocked(),
             "proprio_readout": self._proprio_snapshot_unlocked(),
+            "vision_readout": self._vision_snapshot_unlocked(),
             "timestamp_ms": int(time.time() * 1000),
         }
 
@@ -1641,23 +1660,263 @@ class BigBabyTalkKinderaEngine:
         self.pg.params["proprio0.Wf"] = wf_mat
         return wp_mat, wf_mat, mean_em_norm
 
-    def _current_somatic_layer0_vec_unlocked(self, dm: int) -> Optional[np.ndarray]:
-        sp = getattr(self, "_live_spindle_vec", None)
-        if sp is None:
+    _VISION_RETINAL_GRID = 8
+    _VISION_RETINAL_CHANNELS = 6
+    _VISION_RETINAL_DIM = 8 * 8 * 6  # 384 continuous retinal channels: [R, G, B, Depth_norm, RelHeight_norm, PropSalience]
+
+    def _ensure_vision_heads_unlocked(self) -> Tuple[np.ndarray, np.ndarray, float]:
+        """Initialize or retrieve pure-SEL Layer-0 retinal projection `vision0.Wv` `[384, dm]` and active-inference forward predictor `vision0.Wf` `[384, dm]` (zero external VLM weights)."""
+        dm = int(self.pg.spec.DM)
+        v_sz = int(self.pg.spec.V)
+        v_dim = int(self._VISION_RETINAL_DIM)
+        _, _, mean_em_norm = self._ensure_proprio_heads_unlocked()
+
+        wv = self.pg.params.get("vision0.Wv")
+        wf = self.pg.params.get("vision0.Wf")
+        if wv is not None and wf is not None and tuple(wv.shape) == (v_dim, dm) and tuple(wf.shape) == (v_dim, dm):
+            return wv, wf, mean_em_norm
+
+        em = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
+        tok = self.pg.tokenizer
+
+        def _sem_dir(words: Sequence[str], seed_off: int) -> np.ndarray:
+            acc = np.zeros((dm,), dtype=np.float32)
+            cnt = 0
+            for w in words:
+                for variant in (f" {w}", w):
+                    for tid_raw in tok.encode(variant):
+                        vec = em[int(tid_raw) % v_sz]
+                        acc += vec / max(1e-8, float(np.linalg.norm(vec)))
+                        cnt += 1
+            if cnt == 0 or float(np.linalg.norm(acc)) < 1e-8:
+                acc = np.random.default_rng(4099 + seed_off).standard_normal((dm,)).astype(np.float32)
+            return (acc / max(1e-8, float(np.linalg.norm(acc)))).astype(np.float32)
+
+        ch_dirs = [
+            _sem_dir(("red", "warm", "amber", "glow", "flame"), 0),
+            _sem_dir(("green", "grass", "emerald", "leaf", "meadow"), 1),
+            _sem_dir(("blue", "sky", "water", "sphere", "horizon"), 2),
+            _sem_dir(("near", "close", "front", "reach", "distance"), 3),
+            _sem_dir(("hill", "high", "slope", "ridge", "ground"), 4),
+            _sem_dir(("see", "look", "object", "lantern", "table"), 5),
+        ]
+        x_dirs = [
+            _sem_dir(("left", "west", "side"), 10),
+            _sem_dir(("center", "ahead", "forward", "front"), 11),
+            _sem_dir(("right", "east", "side"), 12),
+        ]
+        y_dirs = [
+            _sem_dir(("up", "above", "sky", "top"), 20),
+            _sem_dir(("horizon", "level", "eyes", "ahead"), 21),
+            _sem_dir(("down", "ground", "floor", "feet"), 22),
+        ]
+
+        wv_rows = np.zeros((v_dim, dm), dtype=np.float32)
+        g_n = self._VISION_RETINAL_GRID
+        c_n = self._VISION_RETINAL_CHANNELS
+        rng = np.random.default_rng(20261227)
+        for gy in range(g_n):
+            yb = 0 if gy < 3 else (1 if gy < 5 else 2)
+            for gx in range(g_n):
+                xb = 0 if gx < 3 else (1 if gx < 5 else 2)
+                fovea_w = 1.25 - 0.12 * (abs(gx - 3.5) + abs(gy - 3.5))
+                for ch in range(c_n):
+                    idx = (gy * g_n + gx) * c_n + ch
+                    ortho_j = rng.standard_normal((dm,)).astype(np.float32)
+                    ortho_j /= max(1e-8, float(np.linalg.norm(ortho_j)))
+                    comb = 0.58 * ch_dirs[ch] + 0.20 * x_dirs[xb] + 0.16 * y_dirs[yb] + 0.06 * ortho_j
+                    comb /= max(1e-8, float(np.linalg.norm(comb)))
+                    wv_rows[idx] = comb * float(max(0.55, fovea_w))
+
+        wv_rows -= np.mean(wv_rows, axis=0, keepdims=True)
+        row_target_norm = 0.0032 * mean_em_norm
+        for i in range(v_dim):
+            wv_rows[i] *= row_target_norm / max(1e-8, float(np.linalg.norm(wv_rows[i])))
+
+        wv_mat = np.ascontiguousarray(wv_rows, dtype=np.float32)
+        wf_mat = np.ascontiguousarray((wv_rows / max(1e-8, row_target_norm)) * 0.28, dtype=np.float32)
+        self.pg.params["vision0.Wv"] = wv_mat
+        self.pg.params["vision0.Wf"] = wf_mat
+        return wv_mat, wf_mat, mean_em_norm
+
+    def _current_visual_layer0_vec_unlocked(self, dm: int) -> Optional[np.ndarray]:
+        rv = getattr(self, "_live_retinal_vec", None)
+        if rv is None:
             return None
-        ts = float(getattr(self, "_live_spindle_ts", 0.0))
-        if time.time() - ts > 30.0:
+        ts = float(getattr(self, "_live_retinal_ts", 0.0))
+        if time.time() - ts > 180.0:
             return None
-        wp, _, mean_em_norm = self._ensure_proprio_heads_unlocked()
-        if wp.shape[1] != dm or sp.shape[0] != wp.shape[0]:
+        wv, _, mean_em_norm = self._ensure_vision_heads_unlocked()
+        if wv.shape[1] != dm or rv.shape[0] != wv.shape[0]:
             return None
-        raw_v = (sp @ wp).astype(np.float32)
-        # Hard norm cap at 6.5% of mean token embedding norm so somatic feeling modulates attention without ever corrupting syntax!
-        max_n = 0.065 * mean_em_norm
+        centered = (rv - np.float32(0.35)).astype(np.float32)
+        raw_v = (centered @ wv).astype(np.float32)
+        max_n = 0.060 * mean_em_norm
         cur_n = float(np.linalg.norm(raw_v))
         if cur_n > max_n and cur_n > 1e-8:
             raw_v *= np.float32(max_n / cur_n)
         return raw_v
+
+    def _current_somatic_layer0_vec_unlocked(self, dm: int) -> Optional[np.ndarray]:
+        p_vec: Optional[np.ndarray] = None
+        sp = getattr(self, "_live_spindle_vec", None)
+        if sp is not None and (time.time() - float(getattr(self, "_live_spindle_ts", 0.0)) <= 30.0):
+            wp, _, mean_em_norm = self._ensure_proprio_heads_unlocked()
+            if wp.shape[1] == dm and sp.shape[0] == wp.shape[0]:
+                p_vec = (sp @ wp).astype(np.float32)
+                max_p = 0.058 * mean_em_norm
+                pn = float(np.linalg.norm(p_vec))
+                if pn > max_p and pn > 1e-8:
+                    p_vec *= np.float32(max_p / pn)
+        v_vec = self._current_visual_layer0_vec_unlocked(dm)
+        if p_vec is None and v_vec is None:
+            return None
+        comb = (p_vec if p_vec is not None else np.zeros((dm,), dtype=np.float32)) + (
+            v_vec if v_vec is not None else np.zeros((dm,), dtype=np.float32)
+        )
+        _, _, mean_em_norm_all = self._ensure_proprio_heads_unlocked()
+        max_comb = 0.085 * mean_em_norm_all
+        cn = float(np.linalg.norm(comb))
+        if cn > max_comb and cn > 1e-8:
+            comb *= np.float32(max_comb / cn)
+        return comb.astype(np.float32)
+
+    def _vision_snapshot_unlocked(self) -> Dict[str, Any]:
+        dm = int(self.pg.spec.DM)
+        wv, _, mean_em_norm = self._ensure_vision_heads_unlocked()
+        vv = self._current_visual_layer0_vec_unlocked(dm)
+        v_norm = float(np.linalg.norm(vv)) if vv is not None else 0.0
+        vis_objs: List[Dict[str, Any]] = []
+        ag_pose: Dict[str, Any] = {}
+        if getattr(self, "_world", None) is not None:
+            try:
+                vis_objs = self._world.visible_entities(observer="lily")[:5]
+                ag = self._world.agents["lily"]
+                ag_pose = {
+                    "x": round(ag.x, 3),
+                    "y": round(ag.y, 3),
+                    "z": round(ag.z, 3),
+                    "yaw_deg": round(ag.yaw_deg, 1),
+                    "holding": ag.holding,
+                    "steps": ag.steps,
+                    "last_action": ag.last_action,
+                }
+            except Exception:
+                pass
+        return {
+            "active": vv is not None,
+            "patch_grid": [8, 8, 6],
+            "channels": int(self._VISION_RETINAL_DIM),
+            "d_model": dm,
+            "wv_shape": list(wv.shape),
+            "visual_vec_norm": round(v_norm, 5),
+            "rel_emb_pct": round(100.0 * v_norm / max(1e-8, mean_em_norm), 2),
+            "free_energy_mse": round(float(getattr(self, "_vision_fe_mse", 0.0)), 5),
+            "updates": int(getattr(self, "_vision_updates", 0)),
+            "source": str(getattr(self, "_live_retinal_source", "heightmap_room")),
+            "lily_pose": ag_pose,
+            "visible": vis_objs,
+        }
+
+    def _update_vision_active_inference_unlocked(
+        self,
+        retinal_flat: np.ndarray,
+        source: str = "heightmap_room",
+        lr_f: float = 0.038,
+        lr_v: float = 0.0018,
+    ) -> Dict[str, Any]:
+        dm = int(self.pg.spec.DM)
+        wv, wf, mean_em_norm = self._ensure_vision_heads_unlocked()
+        arr = np.clip(np.asarray(retinal_flat, dtype=np.float32).reshape(-1), -1.0, 1.0)
+        if arr.shape[0] != wv.shape[0]:
+            return self._vision_snapshot_unlocked()
+        self._live_retinal_vec = arr
+        self._live_retinal_ts = time.time()
+        self._live_retinal_source = source
+
+        nf_src = self._last_nf
+        if nf_src is not None and nf_src.shape[0] == dm:
+            nf_n = (nf_src / max(1e-6, float(np.linalg.norm(nf_src)))).astype(np.float32)
+            v_hat = np.tanh(wf @ nf_n).astype(np.float32)
+            err = (arr - v_hat).astype(np.float32)
+            self._vision_fe_mse = float(np.mean(err * err))
+            grad_f = (err * (1.0 - v_hat * v_hat) * float(lr_f)).astype(np.float32)
+            wf += grad_f[:, None] * nf_n[None, :]
+            np.clip(wf, -2.5, 2.5, out=wf)
+            wv += (err * float(lr_v) * (0.0032 * mean_em_norm))[:, None] * nf_n[None, :]
+            row_cap = 0.0052 * mean_em_norm
+            row_norms = np.linalg.norm(wv, axis=1, keepdims=True)
+            wv *= np.minimum(1.0, row_cap / np.maximum(1e-8, row_norms)).astype(np.float32)
+            self._vision_updates = int(getattr(self, "_vision_updates", 0)) + 1
+            self._static_tensor_stats.pop("vision0.Wv", None)
+            self._static_tensor_stats.pop("vision0.Wf", None)
+
+        sv = self._current_somatic_layer0_vec_unlocked(dm)
+        decs = getattr(self, "_shared_kv_decoders", None)
+        if isinstance(decs, dict):
+            for slot_list in decs.values():
+                if isinstance(slot_list, list):
+                    for sl in slot_list:
+                        sl.set_somatic_bias(sv)
+        snap = self._vision_snapshot_unlocked()
+        if self._last_mech:
+            self._last_mech["vision_readout"] = snap
+        return snap
+
+    def get_world_state(self, observer: str = "lily") -> Dict[str, Any]:
+        with self._lock:
+            if getattr(self, "_world", None) is None:
+                return {"ok": False, "error": "HeightMapWorld unavailable"}
+            snap = self._world.snapshot(observer=observer, include_jpeg=True)
+            rv = np.asarray(snap["retinal_vector"], dtype=np.float32)
+            v_readout = self._update_vision_active_inference_unlocked(rv, source="heightmap_room", lr_f=0.015, lr_v=0.0006)
+            snap["vision_readout"] = v_readout
+            return snap
+
+    def step_world_and_vision(
+        self,
+        agent: str = "lily",
+        action: str = "look",
+        step_dist: float = 0.82,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if getattr(self, "_world", None) is None:
+                return {"ok": False, "error": "HeightMapWorld unavailable"}
+            snap = self._world.step_agent(agent=agent, action=action, step_dist=float(np.clip(step_dist, 0.15, 2.5)))
+            rv = np.asarray(snap["retinal_vector"], dtype=np.float32)
+            v_readout = self._update_vision_active_inference_unlocked(rv, source=f"heightmap:{action}")
+            snap["vision_readout"] = v_readout
+            return snap
+
+    def ingest_dropped_eye_image(self, image_data_url: str) -> Dict[str, Any]:
+        """Project a user-dropped `◉ eye` image through the exact same `[8, 8, 6]` pure-SEL `vision0.Wv` retinal pathway."""
+        import base64 as _b64
+        import io as _io
+        from PIL import Image as _PILImage
+
+        m = re.match(r"^data:image/[a-zA-Z0-9.+-]+;base64,([A-Za-z0-9+/=]+)$", (image_data_url or "").strip())
+        if not m:
+            return {"ok": False, "error": "Invalid data URL"}
+        raw_bytes = _b64.b64decode(m.group(1))
+        im = _PILImage.open(_io.BytesIO(raw_bytes)).convert("RGB").resize((96, 96))
+        rgb = np.asarray(im, dtype=np.float32) / 255.0
+        lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+        gx = np.zeros_like(lum)
+        gy = np.zeros_like(lum)
+        gx[:, 1:-1] = lum[:, 2:] - lum[:, :-2]
+        gy[1:-1, :] = lum[2:, :] - lum[:-2, :]
+        edge_sal = np.clip(np.hypot(gx, gy) * 2.4, 0.0, 1.0)
+        relief_h = np.tanh((lum - float(np.mean(lum))) * 2.2)
+        depth_est = np.clip(0.55 * lum + 0.45 * edge_sal, 0.0, 1.0)
+        blk = 12
+        rgb_b = rgb.reshape(8, blk, 8, blk, 3).mean(axis=(1, 3))
+        dep_b = depth_est.reshape(8, blk, 8, blk).mean(axis=(1, 3))
+        hgt_b = relief_h.reshape(8, blk, 8, blk).mean(axis=(1, 3))
+        sal_b = edge_sal.reshape(8, blk, 8, blk).max(axis=(1, 3))
+        patches = np.concatenate([rgb_b, dep_b[..., None], hgt_b[..., None], sal_b[..., None]], axis=-1).astype(np.float32)
+        with self._lock:
+            v_readout = self._update_vision_active_inference_unlocked(patches.reshape(-1), source="dropped_eye_image")
+            return {"ok": True, "vision_readout": v_readout}
 
     def _proprio_snapshot_unlocked(self) -> Dict[str, Any]:
         dm = int(self.pg.spec.DM)
@@ -1787,8 +2046,8 @@ class BigBabyTalkKinderaEngine:
         # 2. Acquire lock ONLY for the <2 ms atomic pointer swap!
         t_lock = time.perf_counter()
         with self._lock:
-            # Preserve learned sensorimotor / proprioceptive heads (`proprio0.Wp`, `proprio0.Wf`, `motor0.Wm`) across same-DM hot swaps!
-            for keep_k in ("proprio0.Wp", "proprio0.Wf", "motor0.Wm"):
+            # Preserve learned sensorimotor / proprioceptive / retinal heads (`proprio0.*`, `vision0.*`, `motor0.Wm`) across same-DM hot swaps!
+            for keep_k in ("proprio0.Wp", "proprio0.Wf", "vision0.Wv", "vision0.Wf", "motor0.Wm"):
                 old_t = self.pg.params.get(keep_k)
                 if old_t is not None and old_t.ndim == 2 and old_t.shape[1] == int(dm) and keep_k not in staged:
                     if keep_k != "motor0.Wm" or old_t.shape[0] == len(self._MOTOR_GESTURE_KEYS):
@@ -1863,8 +2122,14 @@ class BigBabyTalkKinderaEngine:
             return (0, "embed", -1)
         if name == "posenc0.P":
             return (1, "posenc", -1)
+        if name in ("proprio0.Wp", "proprio0.Wf"):
+            return (2, "proprio", 0)
+        if name in ("vision0.Wv", "vision0.Wf"):
+            return (3, "vision", 0)
         if name == "act0.embed":
-            return (2, "act_embed", -1)
+            return (4, "act_embed", -1)
+        if name == "motor0.Wm":
+            return (10 + nl * 15, "motor", nl)
         m_attn = re.match(r"^attn(\d+)\.(Wq|Wk|Wv|Wo)$", name)
         if m_attn:
             b = int(m_attn.group(1))
@@ -4760,6 +5025,14 @@ class BigBabyTalkKinderaEngine:
                     )
                     else 0.0
                 )
+                melodrama_boilerplate_pen = (
+                    4.8
+                    if re.search(
+                        r"(why are you crying|who are you and why|what's the matter with you|what is the matter with you|sure,\s*here(?:'s| is)\b|i'm sorry,\s*but i\b|provide more context|not ethical for me|beg your pardon)",
+                        low_c,
+                    )
+                    else 0.0
+                )
                 cand_has_words = bool(re.search(r"[A-Za-z0-9]", cand_txt))
                 len_pen = 22.0 if not cand_has_words else (0.8 if len(cand_txt) < 6 else 0.0)
                 cross_turn_rep_pen = 0.0
@@ -4791,7 +5064,7 @@ class BigBabyTalkKinderaEngine:
                         and not (cw_m.endswith("ly") and cw_m[:-2] in dict_words_set)
                     ):
                         oov_cand_pen += 3.5
-                score = mean_lp + sim_bonus + dyadic_bonus - storybook_pen - len_pen - cross_turn_rep_pen - code_drift_pen - oov_cand_pen
+                score = mean_lp + sim_bonus + dyadic_bonus - storybook_pen - melodrama_boilerplate_pen - len_pen - cross_turn_rep_pen - code_drift_pen - oov_cand_pen
                 if (cand_has_words and not best_has_words) or (cand_has_words == best_has_words and (score > best_score or not best_gen_ids)):
                     best_score = score
                     best_pieces = pieces
@@ -4869,6 +5142,11 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
             if route == "/v1/proprioception":
                 with engine._lock:
                     self._send_json(200, {"ok": True, "proprio_readout": engine._proprio_snapshot_unlocked()})
+                return
+            if route == "/v1/world/state":
+                qs_w = parse_qs(parsed.query)
+                obs = (qs_w.get("observer") or ["lily"])[0].strip() or "lily"
+                self._send_json(200, engine.get_world_state(observer=obs))
                 return
             if route == "/v1/fast_readout":
                 qs_f = parse_qs(parsed.query)
@@ -5018,6 +5296,20 @@ def make_handler(engine: BigBabyTalkKinderaEngine):
                     spindle_vector=body.get("spindle_vector") or [],
                     posture=str(body.get("posture", "") or ""),
                 )
+                self._send_json(200, out)
+                return
+
+            if self.path.startswith("/v1/world/step"):
+                out = engine.step_world_and_vision(
+                    agent=str(body.get("agent", "lily") or "lily"),
+                    action=str(body.get("action", "look") or "look"),
+                    step_dist=float(body.get("step_dist", 0.82)),
+                )
+                self._send_json(200, out)
+                return
+
+            if self.path.startswith("/v1/vision/frame"):
+                out = engine.ingest_dropped_eye_image(str(body.get("image", "") or ""))
                 self._send_json(200, out)
                 return
 
