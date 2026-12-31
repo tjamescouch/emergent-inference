@@ -1452,8 +1452,9 @@ class BigBabyTalkKinderaEngine:
     )
 
     def _ensure_motor_head_unlocked(self) -> np.ndarray:
-        dm = int(self.pg.spec.DM)
-        v_sz = int(self.pg.spec.V)
+        em_ref = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
+        dm = int(getattr(self.pg.spec, "DM", em_ref.shape[1]))
+        v_sz = int(getattr(self.pg.spec, "V", em_ref.shape[0]))
         m_cnt = len(self._MOTOR_GESTURE_KEYS)
         cur = self.pg.params.get("motor0.Wm")
         if cur is not None and tuple(cur.shape) == (m_cnt, dm):
@@ -1515,9 +1516,10 @@ class BigBabyTalkKinderaEngine:
         return wm
 
     def _premotor_feature_unlocked(self, cue_text: str = "") -> Tuple[np.ndarray, List[int]]:
+        em_ref = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
         nl = max(1, int(self.pg.spec.NL))
-        dm = int(self.pg.spec.DM)
-        v_sz = int(self.pg.spec.V)
+        dm = int(getattr(self.pg.spec, "DM", em_ref.shape[1]))
+        v_sz = int(getattr(self.pg.spec, "V", em_ref.shape[0]))
         l_early = min(nl - 1, max(0, int((nl - 1) * 0.22)))
         l_mid = min(nl - 1, max(l_early, int((nl - 1) * 0.50)))
         l_late = nl - 1
@@ -1593,8 +1595,8 @@ class BigBabyTalkKinderaEngine:
 
     def _ensure_proprio_heads_unlocked(self) -> Tuple[np.ndarray, np.ndarray, float]:
         """Initialize or retrieve learned Layer-0 afferent projection `proprio0.Wp` `[16, dm]` and forward predictor `proprio0.Wf` `[16, dm]`."""
-        dm = int(self.pg.spec.DM)
-        v_sz = int(self.pg.spec.V)
+        dm = int(getattr(self.pg.spec, "DM", self.pg.params["embed0.Em"].shape[1]))
+        v_sz = int(getattr(self.pg.spec, "V", self.pg.params["embed0.Em"].shape[0]))
         p_cnt = len(self._PROPRIO_CHANNEL_KEYS)
         em = np.asarray(self.pg.params["embed0.Em"], dtype=np.float32)
         mean_em_norm = getattr(self, "_cached_mean_em_norm", None)
@@ -1666,8 +1668,8 @@ class BigBabyTalkKinderaEngine:
 
     def _ensure_vision_heads_unlocked(self) -> Tuple[np.ndarray, np.ndarray, float]:
         """Initialize or retrieve pure-SEL Layer-0 retinal projection `vision0.Wv` `[384, dm]` and active-inference forward predictor `vision0.Wf` `[384, dm]` (zero external VLM weights)."""
-        dm = int(self.pg.spec.DM)
-        v_sz = int(self.pg.spec.V)
+        dm = int(getattr(self.pg.spec, "DM", self.pg.params["embed0.Em"].shape[1]))
+        v_sz = int(getattr(self.pg.spec, "V", self.pg.params["embed0.Em"].shape[0]))
         v_dim = int(self._VISION_RETINAL_DIM)
         _, _, mean_em_norm = self._ensure_proprio_heads_unlocked()
 
@@ -1782,7 +1784,7 @@ class BigBabyTalkKinderaEngine:
         return comb.astype(np.float32)
 
     def _vision_snapshot_unlocked(self) -> Dict[str, Any]:
-        dm = int(self.pg.spec.DM)
+        dm = int(getattr(self.pg.spec, "DM", self.pg.params["embed0.Em"].shape[1]))
         wv, _, mean_em_norm = self._ensure_vision_heads_unlocked()
         vv = self._current_visual_layer0_vec_unlocked(dm)
         v_norm = float(np.linalg.norm(vv)) if vv is not None else 0.0
@@ -1825,7 +1827,7 @@ class BigBabyTalkKinderaEngine:
         lr_f: float = 0.038,
         lr_v: float = 0.0018,
     ) -> Dict[str, Any]:
-        dm = int(self.pg.spec.DM)
+        dm = int(getattr(self.pg.spec, "DM", self.pg.params["embed0.Em"].shape[1]))
         wv, wf, mean_em_norm = self._ensure_vision_heads_unlocked()
         arr = np.clip(np.asarray(retinal_flat, dtype=np.float32).reshape(-1), -1.0, 1.0)
         if arr.shape[0] != wv.shape[0]:
@@ -1919,7 +1921,7 @@ class BigBabyTalkKinderaEngine:
             return {"ok": True, "vision_readout": v_readout}
 
     def _proprio_snapshot_unlocked(self) -> Dict[str, Any]:
-        dm = int(self.pg.spec.DM)
+        dm = int(getattr(self.pg.spec, "DM", self.pg.params["embed0.Em"].shape[1]))
         wp, _, mean_em_norm = self._ensure_proprio_heads_unlocked()
         sv = self._current_somatic_layer0_vec_unlocked(dm)
         s_norm = float(np.linalg.norm(sv)) if sv is not None else 0.0
@@ -1951,7 +1953,7 @@ class BigBabyTalkKinderaEngine:
             except Exception:
                 arr[i] = 0.0
         with self._lock:
-            dm = int(self.pg.spec.DM)
+            dm = int(getattr(self.pg.spec, "DM", self.pg.params["embed0.Em"].shape[1]))
             wp, wf, mean_em_norm = self._ensure_proprio_heads_unlocked()
             self._live_spindle_vec = arr
             self._live_spindle_ts = time.time()

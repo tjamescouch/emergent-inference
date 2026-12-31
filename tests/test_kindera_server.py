@@ -24,9 +24,9 @@ class TestKinderaServerFormatting(unittest.TestCase):
             {"role": "user", "content": "What is your name?"},
         ]
         prompt = format_kindera_messages_to_bpe_prompt(msgs, lambda s: list(s.encode("utf-8")), context_limit=1024)
-        self.assertNotIn("LAYER 1", prompt)
-        self.assertNotIn("Lily", prompt)  # Zero persona-name leak on Turn 0!
-        self.assertEqual(prompt, '"What is your name?" asked James.\n"')
+        self.assertIn("You are Lily (BigBabyCode)", prompt)
+        self.assertIn('"Okay, I understand." said Lily.', prompt)
+        self.assertTrue(prompt.endswith('"What is your name?" asked James.\n"'))
 
     def test_formats_multiturn_history_with_postquote_turn0_and_prequote_turn1(self) -> None:
         msgs = [
@@ -38,10 +38,12 @@ class TestKinderaServerFormatting(unittest.TestCase):
         prompt = format_kindera_messages_to_bpe_prompt(msgs, lambda s: list(s.encode("utf-8")), context_limit=1024)
         self.assertEqual(
             prompt,
+            '"Runtime header." said James.\n'
+            '"Okay, I understand." said Lily.\n'
             '"Hello." said James.\n'
             '"Hello! My name is Lily." said Lily.\n'
             '"Want to play tag?" asked James.\n'
-            'Lily said, "',
+            '"',
         )
 
     def test_parses_inline_tool_calls_cleanly(self) -> None:

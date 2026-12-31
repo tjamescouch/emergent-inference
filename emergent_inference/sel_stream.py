@@ -68,9 +68,12 @@ def find_sel2metal_binary(explicit: Optional[str | Path] = None) -> Path:
         candidates.append(Path(which_p))
 
     sibling = REPO_ROOT.parent / "sel2metal"
+    home_dev = Path.home() / "dev" / "sel2metal"
     candidates.extend([
         sibling / "build" / "sel2metal",
         sibling / "build-portable" / "sel2metal",
+        home_dev / "build" / "sel2metal",
+        home_dev / "build-portable" / "sel2metal",
     ])
 
     for cand in candidates:

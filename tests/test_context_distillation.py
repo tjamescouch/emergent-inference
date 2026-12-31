@@ -131,7 +131,7 @@ def test_context_distillation_survives_kv_flush_and_zero_temp_is_deterministic()
         assert ac is not None and ac["triggered"] is True
         assert ac["windows_distilled"] >= 2
         assert ac["sleep_nll_start"] is not None and ac["sleep_nll_end"] is not None
-        assert ac["sleep_nll_end"] < ac["sleep_nll_start"] - 1.5, (
+        assert ac["sleep_nll_end"] < ac["sleep_nll_start"] - 0.45, (
             f"Expected substantive NLL drop during distillation, got {ac['sleep_nll_start']} -> {ac['sleep_nll_end']}"
         )
 

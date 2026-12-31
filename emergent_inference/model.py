@@ -155,13 +155,25 @@ class PolicyWithBaseline(nn.Module):
         return outputs.logits, values
 
 
+def _resolve_local_gpt2_snapshot(model_id_or_path: str) -> str:
+    if model_id_or_path not in ("openai-community/gpt2", "gpt2"):
+        return model_id_or_path
+    hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+    for hub_dir in ("models--openai-community--gpt2", "models--gpt2"):
+        snap_root = hf_hub / hub_dir / "snapshots"
+        if snap_root.is_dir():
+            snaps = [p for p in sorted(snap_root.glob("*")) if (p / "config.json").is_file()]
+            if snaps:
+                return str(snaps[-1])
+    return model_id_or_path
+
+
 def load_tokenizer(model_id_or_path: str) -> PreTrainedTokenizerBase:
     repo_tok_cache = Path(__file__).resolve().parents[1] / ".hf_cache" / "gpt2_tokenizer"
-    source = (
-        str(repo_tok_cache)
-        if model_id_or_path == "openai-community/gpt2" and repo_tok_cache.exists()
-        else model_id_or_path
-    )
+    if model_id_or_path in ("openai-community/gpt2", "gpt2") and repo_tok_cache.exists():
+        source = str(repo_tok_cache)
+    else:
+        source = _resolve_local_gpt2_snapshot(model_id_or_path)
     tok = AutoTokenizer.from_pretrained(source)
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
@@ -169,7 +181,9 @@ def load_tokenizer(model_id_or_path: str) -> PreTrainedTokenizerBase:
 
 
 def load_pretrained_lm(model_id_or_path: str, device: torch.device) -> PreTrainedModel:
-    model = AutoModelForCausalLM.from_pretrained(model_id_or_path)
+    source = _resolve_local_gpt2_snapshot(model_id_or_path)
+    kwargs = {"attn_implementation": "eager"} if device.type == "mps" else {}
+    model = AutoModelForCausalLM.from_pretrained(source, **kwargs)
     disable_model_dropout(model)
     model.to(device)
     return model

@@ -2,7 +2,7 @@
 
 Can a small pretrained language model (~100M parameters) that already knows English acquire **transferable deductive inference** by playing a cooperative split-premise communication game under reinforcement learning, with no labelled reasoning traces?
 
-This repository implements the pre-registered experimental protocol in [docs/PLAN.md](docs/PLAN.md), the compiled study reports in [**results/README.md**](results/README.md) ([**results/menagerie/**](results/menagerie/README.md), [**results/twins_and_dreams/**](results/twins_and_dreams/README.md), and [**results/big_lily_scaling/**](results/big_lily_scaling/README.md)), the chronological lab notebook in [**docs/RUNNING_LOG.md**](docs/RUNNING_LOG.md), the multi-game Hint-Ladder & RISC signalling specification in [docs/MENAGERIE.md](docs/MENAGERIE.md), and the related-work synthesis in [docs/RELATED.md](docs/RELATED.md).
+Part of the [**Thoughtscape**](https://github.com/tjamescouch/thoughtscape) research studio, this repository implements the OWL specification in [**owl/product.md**](owl/product.md), the pre-registered experimental protocol in [docs/PLAN.md](docs/PLAN.md), the compiled study reports in [**results/README.md**](results/README.md) ([**results/deduction_sweep/**](results/deduction_sweep/README.md), [**results/menagerie/**](results/menagerie/README.md), [**results/twins_and_dreams/**](results/twins_and_dreams/README.md), and [**results/big_lily_scaling/**](results/big_lily_scaling/README.md)), the chronological lab notebook in [**docs/RUNNING_LOG.md**](docs/RUNNING_LOG.md), the multi-game Hint-Ladder & RISC signalling specification in [docs/MENAGERIE.md](docs/MENAGERIE.md), and the related-work synthesis in [docs/RELATED.md](docs/RELATED.md).
 
 ## Experimental Overview
 

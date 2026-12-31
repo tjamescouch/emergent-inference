@@ -309,6 +309,26 @@ def build_parser() -> argparse.ArgumentParser:
     ppush.add_argument("--out-json", default=str(REPO_ROOT / "runs" / "menagerie" / "menagerie_push.json"))
     ppush.add_argument("--out-md", default=str(REPO_ROOT / "results" / "menagerie" / "README.md"))
 
+    p_do = sub.add_parser(
+        "dual-oracle",
+        help="Run Triple-Oracle (forward_chain + 2^m truth-table + Z3 SAT) & anti-shortcut audit.",
+    )
+    p_do.add_argument("--out", type=str, default="", help="Optional JSON output path.")
+
+    p_ds = sub.add_parser(
+        "deduction-sweep",
+        help="Run 5-seed two-player signaling & OOD deduction RL sweep across locked eval sets.",
+    )
+    p_ds.add_argument("--seeds", type=str, default="0,1,2,3,4", help="Comma-separated seeds (0..9).")
+    p_ds.add_argument("--episodes-per-depth", type=int, default=80)
+    p_ds.add_argument("--steps", type=int, default=260)
+    p_ds.add_argument("--no-gpt2-ref", action="store_true")
+    p_ds.add_argument(
+        "--out",
+        type=str,
+        default=str(REPO_ROOT / "results" / "deduction_sweep" / "deduction_sweep_5seed.json"),
+    )
+
     return parser
 
 
@@ -318,6 +338,33 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check_env(strict=args.strict)
     if args.command == "phase1":
         return cmd_phase1(regenerate=args.regenerate)
+
+    if args.command == "dual-oracle":
+        from emergent_inference.dual_oracle import run_full_dual_oracle_and_shortcut_audit
+
+        report = run_full_dual_oracle_and_shortcut_audit(eval_dir=EVAL_DIR)
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["total_oracle_disagreements"] == 0 else 1
+
+    if args.command == "deduction-sweep":
+        from emergent_inference.deduction_sweep import run_full_deduction_sweep
+
+        seed_tuple = tuple(int(x.strip()) for x in args.seeds.split(",") if x.strip())
+        out_p = Path(args.out) if args.out else None
+        summary = run_full_deduction_sweep(
+            repo_root=REPO_ROOT,
+            seeds=seed_tuple,
+            episodes_per_depth=args.episodes_per_depth,
+            steps=args.steps,
+            include_gpt2_reference=not args.no_gpt2_ref,
+            out_json=out_p,
+        )
+        print(f"Completed deduction sweep in {summary['total_wall_time_sec']:.1f}s -> {out_p}")
+        return 0
 
     if args.command == "sel-compile":
         from emergent_inference.sel_stream import SEL_PRESETS, compile_emergent_sel_to_metal

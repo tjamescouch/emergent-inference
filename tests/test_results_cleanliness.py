@@ -23,12 +23,14 @@ def test_results_directory_structure_and_all_markdown_links() -> None:
         results_root / "menagerie" / "README.md",
         results_root / "twins_and_dreams" / "README.md",
         results_root / "big_lily_scaling" / "README.md",
+        results_root / "deduction_sweep" / "README.md",
     )
     for p in expected:
         assert p.is_file(), f"Missing compiled results report: {p}"
 
     md_files = [
         REPO_ROOT / "README.md",
+        *sorted((REPO_ROOT / "owl").rglob("*.md")),
         *sorted((REPO_ROOT / "docs").glob("*.md")),
         *sorted(results_root.rglob("*.md")),
     ]

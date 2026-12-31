@@ -48,6 +48,11 @@ def load_gpt2_token_counter(local_tokenizer_dir: Optional[Path] = None) -> Token
         candidates.append(local_tokenizer_dir)
     repo_cache = Path(__file__).resolve().parents[1] / ".hf_cache" / "gpt2_tokenizer"
     candidates.append(repo_cache)
+    hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+    for hub_dir in ("models--gpt2", "models--openai-community--gpt2"):
+        snap_root = hf_hub / hub_dir / "snapshots"
+        if snap_root.is_dir():
+            candidates.extend(sorted(snap_root.glob("*")))
 
     for path in candidates:
         if path.exists() and (path / "tokenizer.json").exists():
